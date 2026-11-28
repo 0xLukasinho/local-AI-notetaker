@@ -11,6 +11,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from meeting_notes.local_http import host_allowed, origin_allowed
+
 from meeting_notes.meet_detect import Sighting, extract_meet_code
 from meeting_notes.session import slugify
 
@@ -170,8 +172,7 @@ class PresenceServer:
                 if self.path.split("?", 1)[0] != "/presence":
                     self._send(404, b'{"ok":false}')
                     return
-                host = (self.headers.get("Host") or "").split(":")[0].lower()
-                if host not in ("127.0.0.1", "localhost", ""):
+                if not host_allowed(self.headers) or not origin_allowed(self.headers):
                     self._send(403, b'{"ok":false}')
                     return
                 try:

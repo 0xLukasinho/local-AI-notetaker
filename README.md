@@ -245,20 +245,33 @@ The session name comes from a `slack.exe` window title when one clearly has a ch
 - A voice clip or mic test that holds the microphone longer than the join debounce (default 12 seconds) starts a recording. Shorter ones do not.
 - Huddles joined from Slack in Chrome, Edge, or Firefox are not recorded.
 - The channel or DM is only as good as the window title. When the title is just `Slack`, the session is `Slack Huddle` plus the time.
-- Participant names are not read from Slack. The transcript is your microphone against everyone else (`speaker_labels`). The Meet Chrome extension is not started for a Huddle. A future source could supply names the way that extension does; this watcher does not.
+- Participant names are not read from Slack yet. The transcript is your microphone against everyone else (`speaker_labels`). See `docs/TECH-DEBT-REPORT.md` for how names could be read from the Slack app.
 - One recording at a time, shared with Meet and with manual `meeting-notes start`.
 
 ### Speaker names
 
-On Windows the recorder writes three files that share one clock: `audio.wav` (the mix, unchanged), `audio-self.wav` (microphone), and `audio-others.wav` (every WASAPI loopback, summed). Whisper runs on the microphone and on the loopback separately. Microphone lines use `self_name` (default `You`). Loopback lines are other people.
+The recorder writes three files that share one clock: `audio.wav` (the mix), `audio-self.wav` (microphone), and `audio-others.wav` (system audio: everyone else). Whisper runs on the microphone and the system track separately. Microphone lines are you (`self_name`). System-audio lines are other people.
 
-Real names come from Google Meet. A small unpacked Chrome extension reads the participant list, the active-speaker ring, and live captions (only if you turn captions on) from the Meet tab and POSTs them to `127.0.0.1` only while a recording is running. Nothing is injected into the page, so other participants cannot see it. There is no meeting bot and no Meet API.
+**Names come only from Google Meet.** A small unpacked Chrome extension reads, from the Meet tab, the participant list, who Meet highlights as speaking, and live captions if you turn them on. It POSTs that to `127.0.0.1` while a recording is running (`speakers.jsonl` in the session folder). Nothing is injected into the call, and other participants cannot see it. There is no voice recognition, and nothing is guessed from what people say or from window titles, so every name in a transcript was on your Meet screen.
 
-Remote lines are named from the Meet participant list and the active-speaker tile; captions are optional and never needed. If live captions are on (CC button, shown only to you), the caption speaker on screen at that time is used first. If no caption covers a stretch, a tile that shows exactly one speaker is used. If several people are highlighted at once, the line is `Remote` rather than `Ada Lovelace / Grace Hopper`. A two-person call has one other person, so that name is used.
+Each remote word gets, in order:
 
-People talking over each other stay whole sentences. A turn is built for each person on each track before the tracks are merged, so a short "yeah" is its own line and does not chop the other sentence into single words.
+1. the live-caption speaker at that moment (only when CC is on; it is optional);
+2. the one person Meet highlighted as speaking;
+3. on a call with one other person, that person;
+4. the nearest single highlighted speaker within two seconds (Meet's highlight flickers between syllables);
+5. otherwise `Remote` (several people, nobody clearly highlighted), or `Them` without the extension.
 
-While a call is recording, `speakers.jsonl` gets a `caption_speaker` field on every sample (empty when captions are off).
+When Meet shows no participant tiles (you switched tabs, someone is presenting, a layout change), nothing is known about who is speaking. Those remote lines are `Unknown`, never the last name Meet showed, and the transcript gets a line where names stopped and where they came back (`--- Speaker names unavailable from 18:44 to 27:35 ... ---`). `transcript.json` lists these stretches under `meet_gaps`. On a call with one other person nothing is lost, so their name stays and no marker is added. The extension also reads the tiles from Meet's picture-in-picture window when Meet moves them there.
+
+Your own Meet tile is never used for a remote line. It is recognised by `self_name`, by `self_aliases` (put your full Meet display name there, e.g. `self_aliases = "Lukas Müller"`; case and accents do not matter), or by the extension's self flag. If none of those match, the tile whose highlight lines up with your microphone rather than the remote track is taken as you.
+
+Two timing problems are measured from each recording and corrected before naming; `transcript.json` reports both under `alignment`:
+
+- `remote_track_lag_seconds`: older capture helpers queued the first seconds of system audio, so `audio-others.wav` ran 1-4 s late. With loudspeakers the microphone hears the remote side, and that bleed is matched at syllable level to measure the lag. With headphones there is no bleed and nothing to correct.
+- `meet_timeline_lag_seconds`: Meet's speaking highlight trails the audio, and older recordings stamped `speakers.jsonl` from process launch instead of the first audio sample. New recordings store `audio_start_epoch` in `status.json` and a wall clock on every sample.
+
+Speaker bleed: microphone words that repeat the remote track at the same moment are removed (`alignment.bleed_words_removed`). What you said in the same breath is kept. Headphones avoid bleed entirely.
 
 ```bash
 meeting-notes speakers
@@ -272,22 +285,9 @@ That copies the extension to `~/.meeting-notes/chrome-extension` with `speaker_b
 
 Reload the extension if you change the port and run `meeting-notes speakers` again. `meeting-notes speakers --path` prints the folder only.
 
-Without the extension, or when Meet's page structure no longer matches, recording still works. Your lines stay `self_name`. Everyone else is `Them`. If Meet exposes a stable anonymous id but no display name, those become `Speaker A`, `Speaker B`, and so on. The default `self_name` of `You` is replaced by your Meet display name when the extension reports it. Set `self_name` to a real name to keep that label instead.
+Without the extension, or when Meet's page structure no longer matches, recording still works: your lines are `self_name` and everyone else is `Them`. If Meet exposes an anonymous id but no display name, those become `Speaker A`, `Speaker B`, and so on.
 
-Captions are what names people on a call with more than one guest. Leave them off and naming falls back to a tile that shows exactly one speaker, then to `Remote` when several people are highlighted at once. Turn captions on with CC (only you see them). If Meet changes its page and the reader no longer finds caption rows, samples simply omit them, `caption_speaker` stays empty, and the recording continues.
-
-#### Update on the PC
-
-No new packages. From the repo:
-
-1. `git pull`
-2. `meeting-notes speakers` (refreshes the extension copy), then in `chrome://extensions` click Reload on Meeting Notes Speaker Tags
-3. In Meet, press CC so live captions are on. Other people do not see them
-4. End the running watcher and start it again so it loads this code. If it is the hidden autostart process, end that `pythonw` in Task Manager and run `meeting-notes watch --ensure`. A watcher that is already healthy keeps the code it started with.
-
-On the next call with two guests, each remote sentence should carry that person's name. `speakers.jsonl` shows `caption_speaker` on each sample. If you forget CC, `watch.log` and the transcript step say to press it, and unnamed remote lines say `Remote`.
-
-Voice diarization stays off (`diarize = false`). Leave it off. Turning it on needs extra packages and is not part of this setup.
+Slack Huddles have no Meet tab, so a Huddle is `self_name` against `Them`. For a 1:1 Huddle, `meeting-notes reprocess FOLDER --participants "Name"` puts that name on the other side.
 
 `transcript.txt` lines look like:
 
@@ -296,20 +296,15 @@ Voice diarization stays off (`diarize = false`). Leave it off. Turning it on nee
 [00:18] Ada Lovelace: I will send the deck
 ```
 
-`transcript.json` has `self_name`, `participants`, `speaker_source` (`meet`, `tracks`, `diarized`, or `mix`), `captions` (`on` or `off` when the extension reported in), `limits`, and `segments` (`start`, `end`, `speaker`, `text`, `track`). The webhook keeps every existing field and adds `self_name`, `participants`, `speaker_source`, and `speakers` (`start`, `end`, `speaker`, `text`). `speakers` is split across the same chunks as the transcript lines. `participants` and `self_name` are repeated on every chunk.
+`transcript.json` has `self_name`, `participants`, `speaker_source` (`meet`, `participants`, `tracks`, `mix`, or `mic-only`), `captions` (`on` / `off`), `alignment`, `limits`, and `segments` (`start`, `end`, `speaker`, `text`, `track`). The webhook keeps every existing field and adds `self_name`, `participants`, `speaker_source`, and `speakers` (`start`, `end`, `speaker`, `text`), split across the same chunks as the transcript lines.
 
-Limits, also stored on `transcript.json`:
+Limits (also stored on `transcript.json`):
 
-- Other people in the room with you are on the microphone, so they get `self_name`.
-- Remote audio is one mix. A stretch is named from the caption speaker at that time. With captions off, one active tile is used. Otherwise the line is `Remote`. Distinct people are not merged into one combined label.
-- A two-person call has one remote person. That name is used when no caption covers the stretch.
+- People in the room with you are on your microphone, so they get `self_name`.
 - A conference-room speakerphone is a single Meet name.
-- Names are only as good as the Meet tab the extension can see. Captions can be off. A background Meet tab, or a Meet UI change, falls back to `Remote`, `Them`, or `Speaker A` / `Speaker B`.
-- Loudspeakers can leak remote voices into the microphone. When the wording matches, the named remote line is kept. Headphones avoid that.
+- A background Meet tab or a Meet UI change can leave stretches as `Remote`.
 
-On macOS, speaker labels are applied when `speakers.jsonl` exists (the same Chrome extension, posting to `127.0.0.1`). Without that file the transcript stays unlabeled. The watcher runs on macOS as well as Windows. See [macOS automatic recording](#macos-automatic-recording).
-
-`meeting-notes start`, `stop`, Ctrl+C, Ctrl+Alt+Q, and the tray app are unchanged. `meeting-notes watch` records Slack Huddles as well as Google Meet. The watcher does not require the extension.
+`meeting-notes start`, `stop`, Ctrl+C, Ctrl+Alt+Q, and the tray app are unchanged. `meeting-notes start` and `reprocess` name speakers exactly like a watched call.
 
 ### Delivery
 
@@ -359,10 +354,8 @@ Copy `config.example.toml` to `~/.meeting-notes/config.toml`, or use `config.jso
 | `self_name` | `You` | Label for the microphone. `You` is replaced by the Meet display name when the extension reports one. |
 | `speaker_labels` | `true` | `false` keeps unlabeled `[MM:SS] text` and skips the separate tracks. |
 | `speaker_bridge_port` | `8765` | Loopback port for the optional Meet extension. |
-| `diarize` | `false` | Leave off. Captions name remote speakers. `true` is an optional local voice split and needs extra packages. |
-| `diarize_backend` | `auto` | `auto`, `builtin`, `speechbrain`, `resemblyzer`, `pyannote`, or `off`. |
-| `diarize_max_speakers` | `8` | Hint for pyannote. Distant voices are not merged to fit it. |
-| `hf_token` | empty | Optional Hugging Face token for pyannote. Prefer `HF_TOKEN`. Never commit it. |
+| `self_aliases` | empty | Comma-separated other names you go by, above all your full Meet display name. Your own Meet tile is recognised by these. |
+| `known_people` | empty | Extra Whisper spelling hints. Never used to name anyone. |
 | `watcher_health_ping` | `false` | When true, and `webhook_url` is set, POST one `{"type": "watcher-health"}` event if the watcher starts after being down more than 15 minutes on the same local day. Not a transcript. |
 
 ### Autostart
@@ -416,8 +409,8 @@ Limits:
 
 See **[docs/RUNBOOK-macos.md](docs/RUNBOOK-macos.md)**: `scripts/install_macos.sh`
 (installer/updater), `meeting-notes selftest [--capture|--e2e|--verify-signed]`,
-how remote voices get real names with a confidence, delivery/archive, and when
-audio is deleted.
+delivery/archive, and when audio is deleted. Speaker names work as described
+in [Speaker names](#speaker-names).
 
 ## macOS automatic recording
 
@@ -492,7 +485,7 @@ There is no separate Accessibility prompt and no Automation prompt. After changi
 2. Turn on Developer mode
 3. Load unpacked and choose that folder
 
-In Meet, press CC. Captions are only shown to you. They are what puts real names on other people. Voice diarization stays off.
+Captions are optional. Names come from the Meet speaking highlight; CC (only shown to you) adds the caption speaker on top.
 
 ### Transcription
 
@@ -504,7 +497,7 @@ The transcriber is unchanged. On Apple Silicon, faster-whisper finds no CUDA dev
 - The transcript text is sent to Claude via the Claude Code CLI for note generation — this is the only network call on the default `start` / `reprocess` path
 - Transcript-only mode does not call Claude. Watcher sessions do, unless `watcher_transcript_only = true`. If `webhook_url` is set, the watcher POSTs the transcript to that URL after a Meet or a Huddle session finishes. A manual `meeting-notes start` does not POST it. With `watcher_health_ping = true` (default false), a long same-day outage also POSTs one `watcher-health` event to that same URL. That event is not a transcript
 - The optional Chrome extension sends participant names, the active-speaker highlight, and caption lines (only when you have captions on) to `127.0.0.1` on this computer only. It does not join the call or change what other people see
-- Naming remote speakers uses those local caption lines. No extra model is downloaded for that
+- Naming remote speakers uses only what that extension reads. No voice model, no voice profiles
 - All files (audio, transcript, notes) are stored locally in `~/meeting-notes/`
 - No API key is stored; authentication is whatever your Claude Code login is. Webhook credentials live only in `~/.meeting-notes/config.toml` or the `MEETING_NOTES_WEBHOOK_*` environment variables
 
@@ -521,7 +514,7 @@ On macOS, check that microphone permission is granted and run `ffmpeg -f avfound
 On Windows, check that a playback device and a default microphone are enabled in *Settings → System → Sound*. The session's `audio-devices.log` lists the devices the recorder actually opened.
 
 **Action items are attributed to the wrong person**
-Open the session's `transcript.json`. `captions` is `off` when CC was not on: remote lines say `Remote` or a single tile name, and `watch.log` tells you to press CC. `tracks` means the extension never reached the bridge: remote lines say `Them`. Confirm `meeting-notes speakers` was reloaded in Chrome, the Meet tab was open, and `speakers.jsonl` has `caption_speaker` filled in during the call. `meet` means a caption or a single tile supplied a real name. A line is not labeled `Ada / Grace`. Two people talking at once should be two lines. Someone sitting next to you is on the microphone track.
+Open the session's `transcript.json`. `speaker_source` `tracks` means the extension never reached the bridge: remote lines say `Them`. Confirm `meeting-notes extension status`, that the Meet tab was open, and that `speakers.jsonl` exists in the session folder. `meet` means names came from Meet. If your own Meet name shows up as a remote speaker, add it to `self_aliases`. `alignment` shows the timing corrections that were applied; `meeting-notes reprocess FOLDER --no-summary` re-runs naming on a session whose audio is still there.
 
 **Transcript contains only your own voice**
 System audio is a WASAPI loopback per playback device. The recorder follows devices that appear, disappear, or become the default during the call, and it also records a device that is not the default (so Meet can play on headphones while speakers stay the Windows default). `audio-devices.log` and `watch.log` (`recorder:` lines) should show the headphones or speakers you were listening through, and a `default output switched` line when that changes. `system audio silent for 60s while the microphone is active` means those loopbacks heard nothing while you were speaking; the recorder reopens them and logs the open devices. Restart the watcher after updating so the next call uses this path.

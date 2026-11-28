@@ -33,11 +33,6 @@ cuda = [
 app = [
     "PySide6",
 ]
-# Local speaker diarization + voice profiles (scripts/install_macos.sh).
-speakers = [
-    "sherpa-onnx>=1.10",
-    "numpy",
-]
 dev = [
     "pytest",
 ]

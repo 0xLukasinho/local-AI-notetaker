@@ -1,6 +1,7 @@
 """Extension Meet presence, permission wording, and the health fields."""
 
 import json
+import urllib.error
 import urllib.request
 
 from meeting_notes.meet_detect import ChromeMeetDetector, WindowInfo
@@ -150,3 +151,26 @@ def test_in_call_presence_without_a_leave_button_still_counts_when_names_or_code
     )
     assert parsed["in_call"] is True
     assert sighting_from_presence(parsed).participants == ("Priya Shah",)
+
+
+def test_presence_from_another_website_is_refused(tmp_path):
+    # A text/plain POST skips the CORS preflight, so the server itself must
+    # refuse other origins: a fake "in call" would start a recording.
+    book = PresenceBook(clock=lambda: 50.0)
+    server = PresenceServer(book, 0)
+    server.start()
+    try:
+        url = "http://127.0.0.1:%s/presence" % server.port
+        data = json.dumps({"meet_code": "abc-defg-hij", "phase": "in-call", "in_call": True}).encode("utf-8")
+        for origin, expected in (("https://evil.example", 403), ("https://meet.google.com", 200), ("chrome-extension://abcdefghijklmnop", 200)):
+            request = urllib.request.Request(url, data=data, method="POST")
+            request.add_header("Content-Type", "text/plain")
+            request.add_header("Origin", origin)
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    status = response.status
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+            assert status == expected, origin
+    finally:
+        server.stop()

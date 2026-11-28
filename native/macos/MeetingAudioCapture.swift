@@ -249,6 +249,19 @@ final class MixBuffer: @unchecked Sendable {
         lock.unlock()
     }
 
+    // Drop the oldest system-audio samples. System audio usually starts a
+    // few seconds before the microphone delivers its first buffer; without
+    // this, that head start stays queued for the whole call and every remote
+    // word lands seconds late in audio-others.wav and in the mix.
+    func dropSystem(_ count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let drop = min(count, system.count)
+        if drop > 0 {
+            system.removeFirst(drop)
+        }
+    }
+
     func take(frames: Int) -> (mic: [Float], system: [Float]) {
         lock.lock()
         defer { lock.unlock() }
@@ -821,6 +834,10 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
         logLine("capture: writing separate tracks audio-self.wav and audio-others.wav")
     }
     let frameCount = 1600
+    // 0.25 s at 16 kHz: more than the microphone's normal buffer size, so
+    // ordinary burstiness is never trimmed.
+    let syncSlack = 4000
+    var firstFrameWritten = false
     var steps = 0
     var tapRestarts = 0
     while !flag.isSet() {
@@ -849,11 +866,31 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
         }
         // Pace by the microphone clock (or system audio without a mic), not
         // by the sleep: a throttled sleep used to drop half the audio.
-        let available = mix.counts()
+        var available = mix.counts()
         let clock = engine != nil ? available.mic : available.system
         let count = min(clock, frameCount * 50)
         if count <= 0 {
             continue
+        }
+        // Keep the two sources in step: system audio queued beyond what the
+        // microphone has delivered is latency, not content still to come.
+        // Before the first write that is the whole head start; afterwards it
+        // only trims clock drift between the two devices.
+        if engine != nil {
+            let surplus = available.system - available.mic
+            if surplus > (firstFrameWritten ? syncSlack : 0) {
+                mix.dropSystem(surplus)
+                logLine("capture: dropped \(surplus * 1000 / 16000) ms of queued system audio to stay in sync with the microphone")
+                available = mix.counts()
+            }
+        }
+        if !firstFrameWritten {
+            firstFrameWritten = true
+            // Wall-clock time of sample 0 in every WAV. The recorder stores it
+            // so Meet speaker samples are stamped against the audio itself,
+            // not against when this process was launched.
+            let epoch = Date().timeIntervalSince1970 - Double(count) / 16000.0
+            logLine(String(format: "capture: first-frame-epoch=%.3f", epoch))
         }
         let taken = mix.take(frames: count)
         var mixedSamples = [Float]()

@@ -22,8 +22,8 @@ def _jsdom_available():
 pytestmark = pytest.mark.skipif(not _jsdom_available(), reason="node with jsdom (NODE_PATH) not available")
 
 
-def _sample(speaker):
-    out = subprocess.run(["node", SCRIPT, speaker], capture_output=True, text=True, timeout=30, check=True)
+def _sample(speaker, mode=""):
+    out = subprocess.run(["node", SCRIPT, speaker, mode], capture_output=True, text=True, timeout=30, check=True)
     return json.loads(out.stdout)
 
 
@@ -48,3 +48,19 @@ def test_active_speaker_follows_indicator_activity_with_captions_off():
 def test_self_speaking_is_reported_as_self():
     sample = _sample("3")
     assert sample["active"] and all(a["self"] for a in sample["active"])
+
+
+def test_tiles_disappearing_mid_call_is_reported_not_silent():
+    # Tab switch / someone presenting: Meet drops the tiles, the call goes on.
+    sample = _sample("1", "hide")
+    assert sample["tiles_visible"] is False
+    assert sample["tiles_where"] == "none"
+    assert sample["active"] == []
+    assert {p["name"] for p in sample["participants"]} == {"Alex Rivera", "Priya Shah"}
+
+
+def test_tiles_in_the_picture_in_picture_window_are_still_read():
+    sample = _sample("2", "pip")
+    assert sample["tiles_visible"] is True
+    assert sample["tiles_where"] == "pip"
+    assert [a["name"] for a in sample["active"]] == ["Priya Shah"]

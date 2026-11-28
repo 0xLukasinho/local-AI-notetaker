@@ -6,7 +6,6 @@ import sys
 import threading
 from datetime import date
 
-from meeting_notes.atomic_io import atomic_write_json, atomic_write_text
 from meeting_notes.autostart import (
     AutostartError,
     autostart_status,
@@ -260,90 +259,45 @@ def _stop_speaker_bridge(bridge):
         pass
 
 
-def _configure_whisper(config):
-    """Apply config whisper_vocabulary / whisper_device to the transcriber."""
-    from meeting_notes.transcriber import DEFAULT_VOCABULARY, configure, vocabulary_prompt
-
-    configure(
-        initial_prompt=vocabulary_prompt(
-            getattr(config, "whisper_vocabulary", DEFAULT_VOCABULARY)
-        ),
-        device=getattr(config, "whisper_device", None) or None,
-    )
-
-
 def _write_transcript(meeting_dir, config, whisper_model, language):
-    """Transcribe and, when speaker labels are possible, name each line."""
-    from meeting_notes.session_finish import _transcription_slot
-    from meeting_notes.speakers import TRANSCRIPT_JSON, produce_transcript
-    from meeting_notes.transcriber import transcribe_paths
+    """Transcribe and, when speaker labels are possible, name each line.
 
-    _configure_whisper(config)
+    The same path the watcher uses (session_finish.write_transcript), so a
+    manual `start` / `reprocess` names speakers exactly like a watched call.
+    """
+    from meeting_notes.session_finish import write_transcript
 
-    def plain(path):
-        return transcribe(path, model_size=whisper_model, language=language)
-
-    def many(paths):
-        return transcribe_paths(
-            paths,
-            model_size=whisper_model,
-            language=language,
-            word_timestamps=True,
-        )
-
-    with _transcription_slot(bool(getattr(config, "serial_transcription", False))):
-        text, document = _produce_labeled(meeting_dir, config, plain, many, produce_transcript)
-    return _finish_written_transcript(meeting_dir, text, document, TRANSCRIPT_JSON)
-
-
-def _produce_labeled(meeting_dir, config, plain, many, produce_transcript):
-    return produce_transcript(
+    text = write_transcript(
         meeting_dir,
-        self_name=getattr(config, "self_name", "You"),
-        enabled=bool(getattr(config, "speaker_labels", True)),
-        transcribe_plain=plain,
-        transcribe_paths=many,
-        diarize=bool(getattr(config, "diarize", False)),
-        diarize_backend=getattr(config, "diarize_backend", "auto"),
-        diarize_max_speakers=int(getattr(config, "diarize_max_speakers", 8) or 8),
-        hf_token=getattr(config, "hf_token", "") or "",
+        config,
+        whisper_model,
+        language,
+        transcribe_plain=lambda path: transcribe(path, model_size=whisper_model, language=language),
     )
-
-
-def _finish_written_transcript(meeting_dir, text, document, TRANSCRIPT_JSON):
-    atomic_write_text(session_transcript_path(meeting_dir), text)
-    if document is not None:
-        atomic_write_json(os.path.join(meeting_dir, TRANSCRIPT_JSON), document)
-        names = ", ".join(document.get("participants") or [])
-        source = document.get("speaker_source") or "tracks"
-        print(f"Speakers ({source}): {names}")
-        info = document.get("diarization") or {}
-        if info.get("backend") and info.get("clusters"):
-            print(f"Remote voices: {info['clusters']} via {info['backend']}.")
-        elif info.get("reason"):
-            print(f"Remote diarization skipped ({info['reason']}).")
-        pending = [
-            str(entry.get("display") or label)
-            for label, entry in (document.get("speaker_map") or {}).items()
-            if isinstance(entry, dict) and entry.get("status") not in (None, "confirmed")
-        ]
-        if pending:
-            print(
-                "Some speakers could not be named with confidence: "
-                + ", ".join(pending)
-                + ". Relabel with "
-                '`meeting-notes reprocess FOLDER --participants "A, B"` while the audio is still there.'
-            )
-        update_status(
-            meeting_dir,
-            {
-                "self_name": document.get("self_name"),
-                "speaker_source": source,
-                "participants": document.get("participants") or [],
-            },
-        )
+    _print_speaker_summary(meeting_dir)
     return text
 
+
+def _print_speaker_summary(meeting_dir):
+    import json
+
+    try:
+        with open(os.path.join(meeting_dir, "transcript.json"), "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError):
+        return
+    names = ", ".join(document.get("participants") or [])
+    print(f"Speakers ({document.get('speaker_source') or 'tracks'}): {names}")
+    alignment = document.get("alignment") or {}
+    if alignment.get("remote_track_lag_seconds") or alignment.get("meet_timeline_lag_seconds"):
+        print(
+            "Timing corrected: remote track {0:+.2f}s, Meet timeline {1:+.2f}s.".format(
+                alignment.get("remote_track_lag_seconds") or 0.0,
+                alignment.get("meet_timeline_lag_seconds") or 0.0,
+            )
+        )
+    if alignment.get("bleed_words_removed"):
+        print(f"Removed {alignment['bleed_words_removed']} microphone word(s) that were speaker bleed.")
 
 def _wants_transcript_only(args, config):
     if getattr(args, "transcript_only", False) or getattr(args, "no_summary", False):
@@ -623,8 +577,8 @@ def cmd_reprocess(args):
 
     extra_people = _parse_name_list(getattr(args, "participants", None))
     if extra_people:
-        # Names known after the call (the Meet participant list, the invite)
-        # feed speaker naming the same way the extension's roster does.
+        # Names known after the call. Whisper spelling hints, and the remote
+        # name of a 1:1 call that has no Meet samples (see speakers.py).
         import json
 
         known = []
@@ -637,7 +591,7 @@ def cmd_reprocess(args):
             if name.casefold() not in {item.casefold() for item in known}:
                 known.append(name)
         update_status(meeting_dir, {"meet_participants": known})
-        print("Participants for speaker naming: " + ", ".join(known))
+        print("Participants: " + ", ".join(known))
 
     folder_name = os.path.basename(meeting_dir)
     parts = folder_name.split("_", 1)
@@ -1096,8 +1050,8 @@ def cmd_speakers(args):
     print("while a recording is running. Other people in the call cannot see it.")
     print("After every update of this folder, open chrome://extensions and click")
     print("Reload on Meeting Notes Speaker Tags.")
-    print("Recording still works without the extension; names then come from")
-    print("calendar, titles, intros, addressing, and voice profiles.")
+    print("Recording still works without the extension; remote lines are then")
+    print("labeled Them.")
 
 
 def cmd_watch(args):
@@ -1232,8 +1186,9 @@ def build_parser():
     reprocess_parser.add_argument("folder", help="Meeting folder name (from 'meeting-notes list')")
     reprocess_parser.add_argument(
         "--participants",
-        help="Comma-separated names of the people in the call, added to the "
-        "participant list used to name speakers (e.g. from the Meet people panel)",
+        help="Comma-separated names of the people in the call. Added to Whisper's "
+        "spelling hints; when Meet reported nobody and exactly one other person is "
+        "listed (a 1:1 Slack Huddle), their name replaces Them",
     )
     reprocess_parser.add_argument(
         "--model", help=f"Claude model for note generation (default: {DEFAULT_MODEL})"
@@ -1391,45 +1346,16 @@ def build_parser():
     extension_subs.add_parser("status", help="Whether the watcher has heard from the extension")
     extension_parser.set_defaults(func=cmd_extension, extension_command="install")
 
-    calendar_parser = subparsers.add_parser(
-        "calendar",
-        help="Refresh calendar attendees used to name speakers",
-    )
-    calendar_subs = calendar_parser.add_subparsers(dest="calendar_command", required=True)
-    cal_sync = calendar_subs.add_parser("sync", help="Write upcoming Calendar.app events to calendar.json")
-    cal_sync.add_argument("--days", type=int, default=14, help="How many days ahead to include (default 14)")
-    calendar_parser.set_defaults(func=cmd_calendar)
-
     selftest_parser = subparsers.add_parser(
         "selftest",
-        help="Health check: watcher, helper, models, config; --capture/--e2e record a test clip",
+        help="Health check: watcher, helper, config; --capture/--e2e record a test clip and check sync and naming",
     )
     selftest_parser.add_argument("--capture", action="store_true", help="Record a 3-voice clip through the real capture path")
-    selftest_parser.add_argument("--e2e", action="store_true", help="--capture, then transcribe and name the speakers")
+    selftest_parser.add_argument("--e2e", action="store_true", help="--capture, then name the speakers from a Meet timeline for the clip")
     selftest_parser.add_argument("--verify-signed", action="store_true", help="Prove the signed helper captures audio and switch to it")
     selftest_parser.add_argument("--model", default=None, help="Whisper model for --e2e (default: config whisper_model)")
     selftest_parser.add_argument("--keep", action="store_true", help="Keep the temporary recording")
     selftest_parser.set_defaults(func=cmd_selftest)
-
-    voices_parser = subparsers.add_parser(
-        "voices",
-        help="Show or fix who a voice is; manage saved voice profiles",
-    )
-    voices_subs = voices_parser.add_subparsers(dest="voices_command", required=True)
-    voices_subs.add_parser("list", help="People with a saved voice profile")
-    show = voices_subs.add_parser("show", help="Speaker map of one session")
-    show.add_argument("folder")
-    name = voices_subs.add_parser("name", help='Name a voice in a session: voices name FOLDER "Speaker 3" "Jordan"')
-    name.add_argument("folder")
-    name.add_argument("voice")
-    name.add_argument("name")
-    forget = voices_subs.add_parser("forget", help="Delete a saved voice profile")
-    forget.add_argument("name")
-    voices_parser.set_defaults(func=cmd_voices)
-
-    models_parser = subparsers.add_parser("models", help="Speaker-diarization models (sherpa-onnx)")
-    models_parser.add_argument("--download", action="store_true", help="Fetch the public ONNX models if missing")
-    models_parser.set_defaults(func=cmd_models)
 
     return parser
 
@@ -1439,48 +1365,6 @@ def cmd_selftest(args):
 
     report = run(args, _load_config_lenient())
     sys.exit(0 if report.ok else 1)
-
-
-def _session_folder(value):
-    if os.path.isdir(value):
-        return os.path.abspath(value)
-    candidate = os.path.join(os.path.expanduser("~/meeting-notes"), value)
-    if os.path.isdir(candidate):
-        return candidate
-    print(f"Error: session folder not found: {value}", file=sys.stderr)
-    sys.exit(1)
-
-
-def cmd_voices(args):
-    from meeting_notes.voice_profiles import VoiceProfiles
-
-    store = VoiceProfiles()
-    if args.voices_command == "list":
-        for person in store.names():
-            item = store.people[person]
-            print(f"{person}: {item.get('count', 1)} call(s), updated {item.get('updated_at', '?')}")
-        if not store.names():
-            print("No voice profiles yet. They are saved when a name is confirmed.")
-        return
-    if args.voices_command == "forget":
-        print("Forgot." if store.forget(args.name) else "No such profile.")
-        store.save()
-        return
-    folder = _session_folder(args.folder)
-    if args.voices_command == "show":
-        import json as _json
-
-        with open(os.path.join(folder, "transcript.json"), "r", encoding="utf-8") as handle:
-            document = _json.load(handle)
-        for label, entry in (document.get("speaker_map") or {}).items():
-            print(f"{label}: {entry.get('display')}  [{entry.get('status')}, confidence {entry.get('confidence')}]")
-            for why in entry.get("evidence") or []:
-                print(f"    - {why}")
-        return
-    from meeting_notes.speakers import rename_voice
-
-    changed = rename_voice(folder, args.voice, args.name, profiles=store)
-    print(f"Renamed {changed} line(s) to {args.name}. Voice profile saved when available.")
 
 
 def cmd_extension(args):
@@ -1553,32 +1437,6 @@ def cmd_extension_status(args):
         print("If Chrome already has the extension, click Reload on")
         print("chrome://extensions, then join a Meet. If it is not loaded,")
         print("run: meeting-notes extension install")
-
-def cmd_calendar(args):
-    """Refresh calendar.json from macOS Calendar (and the configured ICS URL)."""
-    from meeting_notes.calendar_sync import sync_calendar
-
-    config = _load_config_lenient()
-    days = int(getattr(args, "days", 14) or 14)
-    try:
-        path, count = sync_calendar(config, days=days)
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-    print(f"Wrote {count} event(s) to {path}")
-    print("Attendee names stay in that file (not in the repo) and are used to name speakers.")
-
-
-def cmd_models(args):
-    from meeting_notes.diarize import download_models, model_paths, sherpa_available
-
-    if args.download:
-        download_models()
-    seg, emb = model_paths()
-    print(f"segmentation: {seg} ({'ok' if os.path.isfile(seg) else 'missing'})")
-    print(f"embedding:    {emb} ({'ok' if os.path.isfile(emb) else 'missing'})")
-    print("sherpa-onnx ready" if sherpa_available() else "sherpa-onnx not ready")
-
 
 def main(argv=None):
     parser = build_parser()

@@ -33,10 +33,36 @@ def list_audio_devices():
     return result.stderr
 
 
-def _relay_stderr(stream):
+FIRST_FRAME_MARKER = "capture: first-frame-epoch="
+
+
+def _note_first_frame(line, folder):
+    """Store when sample 0 of the WAVs was captured (wall clock, seconds).
+
+    Meet speaker samples carry the same wall clock, so they are aligned with
+    the audio itself instead of with the moment the helper was launched (the
+    microphone can take several seconds to deliver its first buffer).
+    """
+    if folder is None or FIRST_FRAME_MARKER not in line:
+        return
+    try:
+        epoch = float(line.split(FIRST_FRAME_MARKER, 1)[1].split()[0])
+    except (IndexError, ValueError):
+        return
+    try:
+        from meeting_notes.session import update_status
+
+        update_status(folder, {"audio_start_epoch": round(epoch, 3)})
+    except OSError:
+        pass
+
+
+def _relay_stderr(stream, folder=None):
     try:
         for raw in iter(stream.readline, b""):
-            print(raw.decode("utf-8", "replace"), end="", file=sys.stderr)
+            line = raw.decode("utf-8", "replace")
+            _note_first_frame(line, folder)
+            print(line, end="", file=sys.stderr)
     except Exception:
         pass
 
@@ -149,8 +175,9 @@ def _start_helper(helper, output_path, device_index, separate_tracks=False):
         process.wait(timeout=0.6)
     except subprocess.TimeoutExpired:
         if process.stderr is not None:
+            folder = os.path.dirname(os.path.abspath(output_path))
             threading.Thread(
-                target=_relay_stderr, args=(process.stderr,), daemon=True
+                target=_relay_stderr, args=(process.stderr, folder), daemon=True
             ).start()
         return process
     if process.stderr is not None:
