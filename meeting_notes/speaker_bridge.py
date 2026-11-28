@@ -3,8 +3,8 @@
 The Chrome extension POSTs the active speaker, the participant roster, and
 any live-caption lines here while a recording is running. Nothing is accepted
 from any address other than the loopback bind. Samples are stamped with
-server time, in seconds since `mark_audio_start`, and appended to
-speakers.jsonl.
+server time, in seconds since `mark_audio_start`, plus the wall clock, and
+appended to speakers.jsonl.
 """
 
 import json
@@ -12,6 +12,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from meeting_notes.local_http import host_allowed, origin_allowed
 from meeting_notes.speakers import clean_name, coerce_event, plausible_display_name
 
 
@@ -94,6 +95,9 @@ class SpeakerBridge:
                 if self.path.split("?", 1)[0] != "/speakers":
                     self._send(404, b'{"ok":false}')
                     return
+                if not host_allowed(self.headers) or not origin_allowed(self.headers):
+                    self._send(403, b'{"ok":false}')
+                    return
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
@@ -119,7 +123,10 @@ class SpeakerBridge:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and origin_allowed(self.headers):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -179,6 +186,9 @@ class SpeakerBridge:
         """Write one sample. Caller holds the lock and the audio clock is set."""
         stamped = dict(body)
         stamped["t"] = round(now - self._audio_start, 3)
+        # Wall clock as well: when the capture helper reports when sample 0
+        # was recorded, `t` is recomputed from this at transcription time.
+        stamped["wall"] = round(now, 3)
         event = coerce_event(stamped)
         if event is None:
             return None

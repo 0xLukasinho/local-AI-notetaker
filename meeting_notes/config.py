@@ -79,41 +79,17 @@ class Config:
     self_name: str = "You"
     # Loopback port the Chrome extension posts Meet speaker samples to.
     speaker_bridge_port: int = 8765
-    # Split the remote (system-audio) track into voices on this machine and
-    # name them (see speaker_naming.py). With sherpa-onnx and its models
-    # installed (scripts/install_macos.sh does this) every remote utterance
-    # gets a voice; without them the older caption/tile path is used.
-    diarize: bool = True
-    # auto: sherpa-onnx when installed, then pyannote when a token is set and
-    # that package is installed, then speechbrain, resemblyzer, then the
-    # built-in numpy clusterer. sherpa, builtin, speechbrain, resemblyzer,
-    # pyannote, and off are explicit.
-    diarize_backend: str = "auto"
-    # Hint for neural diarizers. Distant voices are not merged to fit this.
-    diarize_max_speakers: int = 8
-    # Optional. Only pyannote's gated model needs it. Prefer HF_TOKEN in the
-    # environment. Never commit a real token.
-    hf_token: str = ""
     # Off by default. When true, and webhook_url is set, a watcher that starts
     # after being down for more than 15 minutes on the same local day POSTs one
     # {"type": "watcher-health"} event. That body is not a transcript.
     watcher_health_ping: bool = False
-    # --- speaker naming (comma-separated lists; this TOML reader is flat) ---
-    # Other names you go by, so they are never given to a remote voice.
+    # --- speaker names (comma-separated lists; this TOML reader is flat) ---
+    # Other names you go by, e.g. your full Google Meet display name. Your own
+    # Meet tile is recognised by these, so it is never given to a remote line.
     self_aliases: str = ""
-    # People you talk to often. Names here can be matched when someone is
-    # addressed by name, even with no calendar entry.
+    # Names added to Whisper's spelling hints (people you talk to often).
+    # Names never come from this list; they come from Google Meet.
     known_people: str = ""
-    # Who can be in a Slack channel huddle: "executive: A B, C D; gtm: C D".
-    slack_channel_rosters: str = ""
-    # Company / product names that must never be read as a person in titles.
-    organizations: str = "Greek, greek.fi, Bebop, Base, Coinbase"
-    # Calendar attendees: a JSON events file (e.g. synced into Google Drive)
-    # and/or the private iCal URL. Both optional. The URL is a secret.
-    calendar_json_path: str = ""
-    calendar_ics_url: str = ""
-    # Remember voices of confirmed people in ~/.meeting-notes/voices.
-    voice_profiles: bool = True
     # --- delivery / retention ---
     # Also write the complete transcript (txt + json + sha256) here, e.g. a
     # Google Drive synced folder. Empty turns it off.
@@ -136,7 +112,6 @@ _INT_FIELDS = {
     "delivery_attempts",
     "webhook_max_body_bytes",
     "speaker_bridge_port",
-    "diarize_max_speakers",
 }
 _BOOL_FIELDS = {
     "transcript_only",
@@ -144,15 +119,12 @@ _BOOL_FIELDS = {
     "keep_audio",
     "delete_audio_after_delivery",
     "speaker_labels",
-    "diarize",
     "watch_google_meet",
     "watch_slack_huddle",
     "watcher_health_ping",
     "serial_transcription",
-    "voice_profiles",
     "delete_audio_requires_delivery",
 }
-_DIARIZE_BACKENDS = {"auto", "sherpa", "builtin", "speechbrain", "resemblyzer", "pyannote", "off"}
 _KNOWN = {item.name for item in fields(Config)}
 
 
@@ -301,19 +273,12 @@ def _coerce(key, value):
         number = int(value)
         if key == "speaker_bridge_port" and (number < 1 or number > 65535):
             return 8765
-        if key == "diarize_max_speakers" and (number < 1 or number > 12):
-            return 8
         return number
     if key in _FLOAT_FIELDS:
         return float(value)
     if key == "self_name":
         text = str(value).strip()
         return text or "You"
-    if key == "diarize_backend":
-        text = str(value).strip().lower()
-        return text if text in _DIARIZE_BACKENDS else "auto"
-    if key == "hf_token":
-        return str(value).strip()
     return str(value)
 
 
@@ -321,12 +286,6 @@ def _apply_env(config, environ):
     for env_name, field in ENV_OVERRIDES.items():
         if env_name in environ:
             setattr(config, field, environ[env_name])
-    # A Hugging Face token stays out of the repo. Empty vars do not wipe a
-    # value already set in the config file.
-    token = environ.get("HF_TOKEN") or environ.get("HUGGING_FACE_HUB_TOKEN") or ""
-    token = str(token).strip()
-    if token:
-        config.hf_token = token
 
 
 def config_list(value):

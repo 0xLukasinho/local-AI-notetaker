@@ -1,34 +1,54 @@
 """Attribute transcript lines to people.
 
-The microphone track is the local user (`self_name`). System-audio loopback is
-everyone else, mixed into one file. Remote words are named from Meet live
-captions: the caption speaker on screen at that time. If no caption covers
-the stretch, the active-speaker tile is used when it shows exactly one
-person. Otherwise the line is "Remote" (or "Them" when the extension sent no
-roster). Distinct people are never glued into one "Ada / Grace" label.
+Who said what comes from two places only:
 
-A two-person call has one remote name, so that name is used when captions
-are off. Voice diarization (`diarize.py`) runs only when `diarize` is set.
-Stable anonymous ids still become "Speaker A", "Speaker B", and so on.
+* The microphone track (audio-self.wav) is the local user, `self_name`.
+* Everyone else is on the system-audio track (audio-others.wav). Each remote
+  word is named from what Google Meet itself shows, as read by the Chrome
+  extension into speakers.jsonl: the live caption speaker when captions are
+  on, otherwise the participant tile Meet highlights as speaking. A call
+  with one other participant names every remote line after that person.
+  Whatever Meet did not attribute is "Remote" ("Them" without the extension).
 
-Turns are built per track and speaker before the tracks are interleaved, so
-overlapping speech stays whole sentences instead of alternating single words.
+There is no voice recognition and nothing is guessed from what was said.
+Every name in a transcript was on the Meet screen during the call.
+
+The local user's own Meet tile is recognised by `self_name`, `self_aliases`,
+the extension's self flag, or (when none of those match) by whose speaking
+highlight lines up with the microphone instead of the remote track.
+
+Two timing problems are measured from the recording and corrected before
+naming (`estimate_alignment`): the remote track can lag the microphone (older
+capture helpers queued seconds of system audio at the start), and the Meet
+timeline can trail the audio (it was stamped from process launch, and the
+speaking highlight itself lags speech).
+
+Speaker bleed: with loudspeakers the microphone also hears the remote side.
+Microphone words that repeat the remote track at the same moment are removed
+(`remove_bleed`).
 
 This module does not open devices or load Whisper. Callers pass transcript
-segments and speaker samples in.
+segments in.
 """
 
 import array
+import bisect
 import json
 import os
 import re
 import sys
+import unicodedata
 import wave
 from difflib import SequenceMatcher
 
 
 THEM = "Them"
 REMOTE = "Remote"
+# Remote speech while Meet showed no participant tiles (tab switched, someone
+# presenting, a layout change, the extension stopped). Whoever reads the
+# transcript decides from context; nothing is carried over from the last name.
+UNKNOWN = "Unknown"
+MARKER_TRACK = "marker"
 # Used when the system-audio track was recorded but is digital silence (every
 # sample is 0). The microphone then also hears remote voices from the
 # speakers, so its lines cannot be attributed to self_name.
@@ -44,29 +64,62 @@ SELF_TRACK = "audio-self.wav"
 OTHERS_TRACK = "audio-others.wav"
 
 # A Meet sample covers until the next sample, but not longer than this. The
-# extension heartbeats about once a second while a call is open.
+# extension reports about once a second while a call is open.
 SAMPLE_COVER_SECONDS = 1.6
 TURN_GAP_SECONDS = 1.0
 # Skip Whisper on a track this quiet. Speech sits well above it; a muted or
 # unused track does not, and Whisper will invent words on digital silence.
 SILENT_TRACK_RMS = 0.004
-BLEED_OVERLAP = 0.55
-BLEED_SIMILARITY = 0.84
+
+# Remote naming.
+# Meet's highlight flickers between syllables; a word in such a gap takes the
+# nearest single highlighted speaker within this distance.
+NEAREST_SPEAKER_SECONDS = 2.0
+# A run of words shorter than this, between other speakers' words, is treated
+# as highlight flicker and takes its neighbours' name.
+FLICKER_SECONDS = 0.7
+FLICKER_WORDS = 2
+
+# Meet samples further apart than this, or samples saying no tiles were
+# visible, are a gap: the remote speaker is Unknown there.
+GAP_MIN_SECONDS = 4.0
+
+# Alignment search.
+ALIGN_HZ = 20
+ALIGN_MAX_LAG_SECONDS = 10.0
+TRACK_LAG_MIN_CORRELATION = 0.1
+TRACK_LAG_MIN_SHARPNESS = 2.0
+TIMELINE_LAG_MIN_CORRELATION = 0.15
+
+# Bleed removal.
+BLEED_WINDOW_SECONDS = 2.0
+BLEED_MIN_RUN = 3
 
 SPEAKER_LIMITS = [
     "The microphone track is labeled with self_name. Other people in the same room share that label.",
-    "Remote audio is one system-loopback mix. Each stretch is named from the Meet caption speaker at that time. With captions off, a single active tile is used. If neither names one person, the line is Remote. Distinct people are not merged into one combined label.",
-    "A two-person call has one remote person. That name is used when no caption covers the stretch.",
+    "Remote names come only from Google Meet (the Chrome extension reads the speaking highlight and, when on, live captions). Nothing is guessed from voices or wording.",
+    "A two-person call has one remote person, so every remote line gets that name.",
+    "With several remote people, a stretch Meet did not attribute to exactly one person is labeled Remote.",
     "A conference-room speakerphone is a single Meet name, not each person around it.",
-    "Names are read from the Meet tab while it is open, including live captions when the user has turned them on. Captions being off is normal. A background tab, no Chrome extension, or a Meet UI change falls back to Them, Speaker 2, or Speaker A/B.",
-    "Loudspeakers can leak remote voices into the microphone. Matching wording is kept on the named remote line. Headphones avoid that leak.",
+    "Slack Huddles and calls without the extension are labeled self_name and Them.",
+    "Loudspeakers leak remote voices into the microphone. Microphone words that repeat the remote track are removed; headphones avoid the leak entirely.",
 ]
+
+
+# --- names ------------------------------------------------------------------
 
 
 def clean_name(value):
     if value is None:
         return ""
     return " ".join(str(value).split())
+
+
+def fold_name(value):
+    """Case- and accent-insensitive key: "Lukas Müller" == "lukas unterschutz"."""
+    text = unicodedata.normalize("NFKD", clean_name(value))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.casefold()
 
 
 # Meet toasts are full sentences that share a tile with the real name.
@@ -118,8 +171,29 @@ def clean_text(value):
     return " ".join(str(value).split())
 
 
+def _unique(items):
+    seen = []
+    for item in items:
+        if item and item not in seen:
+            seen.append(item)
+    return seen
+
+
+# --- audio tracks -----------------------------------------------------------
+
+
+def _numpy():
+    try:
+        import numpy
+
+        return numpy
+    except Exception:
+        return None
+
+
 def track_rms(path):
-    """RMS of a 16-bit PCM WAV, or None when the file is not that format."""
+    """RMS of a 16-bit PCM WAV (0..1), or None when the file is not that format."""
+    np = _numpy()
     with wave.open(str(path), "rb") as handle:
         if handle.getsampwidth() != 2 or handle.getnchannels() < 1:
             return None
@@ -127,11 +201,16 @@ def track_rms(path):
         total = 0.0
         count = 0
         while True:
-            raw = handle.readframes(16000)
+            raw = handle.readframes(160000)
             if not raw:
                 break
-            usable = raw[: len(raw) - (len(raw) % 2)]
+            usable = raw[: len(raw) - (len(raw) % (2 * channels))]
             if not usable:
+                continue
+            if np is not None:
+                samples = np.frombuffer(usable, dtype="<i2")[::channels].astype(np.float64)
+                total += float(np.dot(samples, samples))
+                count += int(samples.size)
                 continue
             samples = array.array("h")
             samples.frombytes(usable)
@@ -182,12 +261,50 @@ def track_is_digital_silence(path):
         return False
 
 
-def _unique(items):
-    seen = []
-    for item in items:
-        if item and item not in seen:
-            seen.append(item)
-    return seen
+def track_envelope(path, hz=ALIGN_HZ):
+    """RMS per 1/hz seconds of a 16-bit WAV as a numpy array, or None."""
+    np = _numpy()
+    if np is None or not path or not os.path.isfile(path):
+        return None
+    try:
+        with wave.open(str(path), "rb") as handle:
+            if handle.getsampwidth() != 2:
+                return None
+            channels = max(1, handle.getnchannels())
+            hop = max(1, handle.getframerate() // int(hz))
+            chunk = hop * int(hz) * 60
+            parts = []
+            carry = np.zeros(0, dtype=np.float32)
+            while True:
+                raw = handle.readframes(chunk)
+                if not raw:
+                    break
+                usable = raw[: len(raw) - (len(raw) % (2 * channels))]
+                samples = np.frombuffer(usable, dtype="<i2").astype(np.float32)
+                if channels > 1:
+                    samples = samples.reshape(-1, channels).mean(axis=1)
+                samples = np.concatenate([carry, samples])
+                frames = samples.size // hop
+                if frames:
+                    block = samples[: frames * hop].reshape(frames, hop)
+                    parts.append(np.sqrt((block * block).mean(axis=1)))
+                carry = samples[frames * hop :]
+    except (OSError, wave.Error, EOFError, ValueError):
+        return None
+    if not parts:
+        return None
+    return np.concatenate(parts)
+
+
+def _speech_mask(envelope):
+    """Frames clearly above the track's own noise floor."""
+    np = _numpy()
+    floor = float(np.percentile(envelope, 20))
+    threshold = max(floor * 4.0, 100.0)  # ~12 dB over the floor, int16 units
+    return (envelope > threshold).astype(np.float32)
+
+
+# --- Meet samples -----------------------------------------------------------
 
 
 def coerce_event(item):
@@ -213,10 +330,7 @@ def coerce_event(item):
         if isinstance(entry, str):
             name = plausible_display_name(entry)
             if name:
-                if into_active:
-                    active.append(name)
-                else:
-                    participants.append(name)
+                (active if into_active else participants).append(name)
             return
         if not isinstance(entry, dict):
             return
@@ -268,8 +382,6 @@ def coerce_event(item):
             text = clean_text(entry.get("text"))[:600]
             if speaker and text:
                 captions.append({"speaker": speaker, "text": text})
-    # Debug field written on every sample so a log shows who the caption
-    # reader saw, including an empty string when captions are off.
     caption_speaker = plausible_display_name(item.get("caption_speaker") or "")[:80]
     captions_enabled = item.get("captions_enabled")
     if captions_enabled is not None:
@@ -290,11 +402,21 @@ def coerce_event(item):
     }
     if captions_enabled is not None:
         event["captions_enabled"] = captions_enabled
+    try:
+        if item.get("wall") is not None:
+            event["wall"] = float(item["wall"])
+    except (TypeError, ValueError):
+        pass
     return event
 
 
-def load_speaker_events(path):
-    """Load speakers.jsonl. Bad lines are skipped."""
+def load_speaker_events(path, audio_start_epoch=None):
+    """Load speakers.jsonl. Bad lines are skipped.
+
+    With `audio_start_epoch` (when sample 0 of the WAVs was captured, from
+    the capture helper), each sample's time is recomputed from its wall
+    clock, so the timeline matches the audio rather than process launch.
+    """
     if not path or not os.path.isfile(path):
         return []
     events = []
@@ -312,26 +434,50 @@ def load_speaker_events(path):
             except json.JSONDecodeError:
                 continue
             event = coerce_event(item)
-            if event is not None:
-                events.append(event)
+            if event is None:
+                continue
+            if audio_start_epoch is not None and "wall" in event:
+                event["t"] = round(event["wall"] - float(audio_start_epoch), 3)
+            events.append(event)
     events.sort(key=lambda event: event["t"])
     return events
 
 
 def meet_self_name(events):
-    for event in events:
+    for event in events or []:
         if event.get("self"):
             return event["self"]
     return ""
 
 
-def choose_self_label(configured, events):
+def choose_self_label(configured, events, self_meet_name=""):
     """Use the Meet display name when the config still has the default."""
     configured = clean_name(configured) or "You"
-    observed = meet_self_name(events)
+    observed = self_meet_name or meet_self_name(events)
     if configured == "You" and observed:
         return observed
     return configured
+
+
+def self_keys(events, self_label, aliases=()):
+    """Folded names that are the local user."""
+    keys = {fold_name(self_label), fold_name(meet_self_name(events)), "you"}
+    for alias in aliases or ():
+        keys.add(fold_name(alias))
+    keys.discard("")
+    return keys
+
+
+def _anonymous_label(index):
+    """0 -> Speaker A, 25 -> Speaker Z, 26 -> Speaker AA."""
+    letters = ""
+    value = index
+    while True:
+        letters = chr(ord("A") + (value % 26)) + letters
+        value = value // 26 - 1
+        if value < 0:
+            break
+    return f"Speaker {letters}"
 
 
 def _id_labels(events):
@@ -346,604 +492,675 @@ def _id_labels(events):
         for ident in event.get("active_ids") or []:
             if ident not in named and ident not in order:
                 order.append(ident)
-        for ident in (event.get("named_ids") or {}):
-            if ident not in named and ident not in order:
-                order.append(ident)
     labels = dict(named)
     for index, ident in enumerate(order):
-        labels[ident] = _diarized_label(index)
+        labels[ident] = _anonymous_label(index)
     return labels
 
 
-def _diarized_label(index):
-    """0 -> Speaker A, 25 -> Speaker Z, 26 -> Speaker AA."""
-    letters = ""
-    value = index
-    while True:
-        letters = chr(ord("A") + (value % 26)) + letters
-        value = value // 26 - 1
-        if value < 0:
-            break
-    return f"Speaker {letters}"
+def caption_status(events):
+    """`on` when captions were enabled or a line was seen, else `off`."""
+    if not events:
+        return ""
+    for event in events:
+        if clean_name(event.get("caption_speaker") or "") or event.get("captions"):
+            return "on"
+        if event.get("captions_enabled"):
+            return "on"
+    return "off"
 
 
-def _names_at(event, ignore, id_labels):
-    names = []
-    for name in event.get("active") or []:
-        if name and name not in ignore:
-            names.append(name)
-    for ident in event.get("active_ids") or []:
-        label = id_labels.get(ident) or ""
-        if label and label not in ignore:
-            names.append(label)
-    return _unique(names)
+class MeetTimeline:
+    """Who Meet showed as speaking, over time, with the local user split out.
 
-
-def speaker_for_interval(start, end, events, ignore_names=None, id_labels=None, self_label=None):
-    """Name that best covers [start, end).
-
-    `ignore_names` are dropped (the local Meet user on the remote track).
-    When `self_label` is set, those ignored names are counted as the local
-    user instead. That is the mixed-audio path, where one file contains both.
+    `self_keys` are folded names of the local user; those never name a
+    remote word. Built once per transcript; lookups use bisect so a long
+    call with tens of thousands of words stays fast.
     """
-    ignore = set(ignore_names or [])
-    id_labels = id_labels or {}
-    start = float(start)
-    end = float(end)
-    if end <= start:
-        end = start + 0.01
-    span = end - start
-    totals = {}
-    ordered = sorted(events, key=lambda event: event["t"])
-    for index, event in enumerate(ordered):
-        begin = float(event["t"])
-        if index + 1 < len(ordered):
-            finish = float(ordered[index + 1]["t"])
-        else:
-            finish = begin + SAMPLE_COVER_SECONDS
-        if finish - begin > SAMPLE_COVER_SECONDS:
-            finish = begin + SAMPLE_COVER_SECONDS
-        lo = max(start, begin)
-        hi = min(end, finish)
-        if hi <= lo:
-            continue
-        names = _names_at(event, ignore, id_labels)
-        if not names and self_label and event.get("self_active"):
-            names = [self_label]
-        if not names:
-            continue
-        share = (hi - lo) / float(len(names))
-        for name in names:
-            totals[name] = totals.get(name, 0.0) + share
-    if not totals:
-        return THEM
-    ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
-    top_name, top = ranked[0]
-    if top < 0.2 * span and top < 0.3:
-        return THEM
-    if len(ranked) > 1:
-        second_name, second = ranked[1]
-        if second >= 0.45 * top and second >= 0.25 * span:
-            return f"{top_name} / {second_name}"
-    return top_name
 
-
-def _ignore_names(events, self_label):
-    ignore = {"", "You", THEM}
-    label = clean_name(self_label)
-    if label:
-        ignore.add(label)
-    observed = meet_self_name(events)
-    if observed:
-        ignore.add(observed)
-    return ignore
-
-
-def _event_bounds(events):
-    ordered = sorted(events or [], key=lambda event: event["t"])
-    bounds = []
-    for index, event in enumerate(ordered):
-        begin = float(event["t"])
-        if index + 1 < len(ordered):
-            finish = float(ordered[index + 1]["t"])
-        else:
-            finish = begin + SAMPLE_COVER_SECONDS
-        if finish - begin > SAMPLE_COVER_SECONDS:
-            finish = begin + SAMPLE_COVER_SECONDS
-        if finish <= begin:
-            finish = begin + 0.01
-        bounds.append((begin, finish))
-    return ordered, bounds
-
-
-def remote_parties(events, self_label):
-    """Remote display names, then anonymous Meet ids, excluding the local user.
-
-    Caption speakers count as names. They are how a call is recognized as
-    having two or more remote people when the tile highlight is wrong.
-    """
-    ignore = _ignore_names(events, self_label)
-    names = []
-    for event in events or []:
-        seen = []
-        seen.extend(event.get("participants") or [])
-        seen.extend(event.get("active") or [])
-        for caption in event.get("captions") or []:
-            seen.append(caption.get("speaker"))
-        for name in seen:
-            if name and name not in ignore and name not in names:
-                names.append(name)
-    id_labels = _id_labels(events)
-    anons = []
-    named_ids = set()
-    for event in events or []:
-        named_ids.update((event.get("named_ids") or {}).keys())
-    for event in events or []:
-        for ident in event.get("active_ids") or []:
-            if ident in named_ids:
+    def __init__(self, events, keys):
+        self.events = sorted(events or [], key=lambda event: event["t"])
+        self.keys = set(keys)
+        id_labels = _id_labels(self.events)
+        self.starts = []
+        self.spans = []  # (begin, finish, remote names, self active)
+        self.blind = []  # (begin, finish) samples with no tiles visible
+        for index, event in enumerate(self.events):
+            begin = float(event["t"])
+            if index + 1 < len(self.events):
+                finish = min(float(self.events[index + 1]["t"]), begin + SAMPLE_COVER_SECONDS)
+            else:
+                finish = begin + SAMPLE_COVER_SECONDS
+            if finish <= begin:
+                finish = begin + 0.01
+            if event.get("tiles_visible") is False:
+                # The extension says Meet showed no tiles: nothing is known
+                # about who spoke. Kept only for the participant list.
+                self.blind.append((begin, finish))
                 continue
-            label = id_labels.get(ident) or ""
-            if not label or label in ignore or label in names or label in anons:
+            names = []
+            self_active = bool(event.get("self_active"))
+            for name in event.get("active") or []:
+                if self.is_self(name):
+                    self_active = True
+                elif name not in names:
+                    names.append(name)
+            for ident in event.get("active_ids") or []:
+                label = id_labels.get(ident) or ""
+                if label and not self.is_self(label) and label not in names:
+                    names.append(label)
+            self.starts.append(begin)
+            self.spans.append((begin, finish, tuple(names), self_active))
+        self.captions = self._caption_intervals()
+        self.caption_starts = [item[0] for item in self.captions]
+        self.remote_people = self._remote_people()
+        self.exclusive = [span for span in self.spans if len(span[2]) == 1]
+        self.exclusive_mids = [(span[0] + span[1]) / 2.0 for span in self.exclusive]
+
+    def is_self(self, name):
+        return fold_name(name) in self.keys
+
+    def gaps(self, until):
+        """Stretches up to `until` seconds with no usable Meet sample.
+
+        Usable means the extension saw participant tiles. Before the first
+        sample, between samples more than GAP_MIN_SECONDS apart, and after
+        the last one, Meet said nothing about who was speaking.
+        """
+        out = []
+        cursor = 0.0
+        for begin, finish, _names, _self in self.spans:
+            if begin - cursor >= GAP_MIN_SECONDS:
+                out.append((cursor, begin))
+            cursor = max(cursor, finish)
+        if until - cursor >= GAP_MIN_SECONDS:
+            out.append((cursor, float(until)))
+        self._gaps = out
+        self._gap_starts = [gap[0] for gap in out]
+        return out
+
+    def in_gap(self, start, end):
+        """True when [start, end) lies mostly inside a gap (call `gaps` first)."""
+        gaps = getattr(self, "_gaps", None)
+        if not gaps:
+            return False
+        middle = (float(start) + float(end)) / 2.0
+        index = bisect.bisect_right(self._gap_starts, middle) - 1
+        return index >= 0 and gaps[index][0] <= middle < gaps[index][1]
+
+    def shifted(self, seconds):
+        """A copy with every sample moved earlier by `seconds`."""
+        moved = []
+        for event in self.events:
+            item = dict(event)
+            item["t"] = float(event["t"]) - float(seconds)
+            moved.append(item)
+        return MeetTimeline(moved, self.keys)
+
+    def _caption_intervals(self):
+        """(start, end, speaker) owned by the remote caption speaker at that time."""
+        raw = []
+        last_text = {}
+        for event, (begin, finish, _names, _self) in zip(self.events, self.spans):
+            explicit = clean_name(event.get("caption_speaker") or "")
+            if explicit:
+                if not self.is_self(explicit):
+                    raw.append((begin, finish, explicit))
+                for caption in event.get("captions") or []:
+                    last_text[caption.get("speaker")] = caption.get("text")
                 continue
-            anons.append(label)
-    return names, anons
-
-
-def single_remote_name(events, self_label):
-    """The one other person on a two-person call, or "" when that is not known."""
-    names, anons = remote_parties(events, self_label)
-    if len(names) == 1 and not anons:
-        return names[0]
-    return ""
-
-
-def _interval_overlap(start, end, begin, finish):
-    lo = max(float(start), float(begin))
-    hi = min(float(end), float(finish))
-    if hi <= lo:
-        return 0.0
-    return hi - lo
-
-
-def live_caption_intervals(events, self_label):
-    """Time ranges owned by the caption speaker active then.
-
-    `caption_speaker` on a sample is that person until the next sample.
-    Older logs that only stored caption rows use the row whose text changed.
-    Samples where two rows change at once are skipped. No captions yields [].
-    """
-    ignore = _ignore_names(events, self_label)
-    ordered, bounds = _event_bounds(events)
-    last_text = {}
-    raw = []
-    for event, (begin, finish) in zip(ordered, bounds):
-        explicit = clean_name(event.get("caption_speaker") or "")
-        if explicit and explicit not in ignore:
-            raw.append({"start": begin, "end": finish, "speaker": explicit})
+            changed = []
             for caption in event.get("captions") or []:
                 speaker = caption.get("speaker") or ""
                 text = caption.get("text") or ""
-                if speaker and text:
-                    last_text[speaker] = text
-            continue
-        changed = []
-        for caption in event.get("captions") or []:
-            speaker = caption.get("speaker") or ""
-            text = caption.get("text") or ""
-            if not speaker or not text or speaker in ignore:
-                continue
-            previous = last_text.get(speaker)
-            if previous is None or text != previous:
-                changed.append(speaker)
-            last_text[speaker] = text
-        changed = _unique(changed)
-        if len(changed) != 1:
-            continue
-        raw.append({"start": begin, "end": finish, "speaker": changed[0]})
-    return _merge_named_intervals(raw)
+                if not speaker or not text:
+                    continue
+                if last_text.get(speaker) != text and speaker not in changed:
+                    changed.append(speaker)
+                last_text[speaker] = text
+            if len(changed) == 1 and not self.is_self(changed[0]):
+                raw.append((begin, finish, changed[0]))
+        merged = []
+        for begin, finish, speaker in raw:
+            if merged and merged[-1][2] == speaker and begin <= merged[-1][1] + 0.35:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], finish), speaker)
+            else:
+                merged.append((begin, finish, speaker))
+        return merged
 
+    def _remote_people(self):
+        names = []
+        folded = set()
+        for event in self.events:
+            seen = list(event.get("participants") or []) + list(event.get("active") or [])
+            seen += [caption.get("speaker") for caption in event.get("captions") or []]
+            for name in seen:
+                key = fold_name(name)
+                if name and key not in self.keys and key not in folded:
+                    folded.add(key)
+                    names.append(name)
+        for _begin, _finish, spoken, _self in self.spans:
+            for name in spoken:
+                key = fold_name(name)
+                if key not in folded:
+                    folded.add(key)
+                    names.append(name)
+        return names
 
-def caption_status(events):
-    """`on` when captions were enabled or a line was seen, else `off` or "".
-
-    No caption text is not enough to say captions were off. A solo call, or
-    captions that are on while nobody else speaks, has no lines. `off` is
-    only when a sample says the CC control was off and no line was seen.
-    Samples that never reported the control stay `off` when they also have
-    no lines, which is what older logs mean.
-    """
-    if not events:
-        return ""
-    saw_line = False
-    saw_on = False
-    saw_off = False
-    reported = False
-    for event in events:
-        if clean_name(event.get("caption_speaker") or "") or event.get("captions"):
-            saw_line = True
-        if "captions_enabled" not in event:
-            continue
-        reported = True
-        if event.get("captions_enabled"):
-            saw_on = True
-        else:
-            saw_off = True
-    if saw_line or saw_on:
-        return "on"
-    if reported and saw_off:
-        return "off"
-    if not reported:
-        return "off"
-    return ""
-
-
-def _has_multiple_remotes(events, self_label):
-    names, anons = remote_parties(events, self_label)
-    return len(names) + len(anons) >= 2
-
-
-def label_remote_interval(start, end, events, self_label, caption_intervals, id_labels, mixed=False):
-    """Name one remote stretch. Never a combined "A / B" label.
-
-    Captions first, then the only other person on a two-person call, then a
-    tile that shows exactly one remote speaker, then Remote or Them.
-    """
-    self_label = clean_name(self_label) or "You"
-    caption = caption_speaker_for_interval(start, end, caption_intervals)
-    if caption:
-        return caption
-    if not mixed:
-        solo = single_remote_name(events, self_label)
-        if solo:
-            return solo
-    ignore = set()
-    observed = meet_self_name(events)
-    if observed:
-        ignore.add(observed)
-    if not mixed and self_label:
-        ignore.add(self_label)
-    label = speaker_for_interval(
-        start,
-        end,
-        events,
-        ignore_names=ignore,
-        id_labels=id_labels,
-        self_label=self_label if mixed else None,
-    )
-    if " / " in str(label):
-        return REMOTE
-    if label and label != THEM:
-        return label
-    if _has_multiple_remotes(events, self_label):
-        return REMOTE
-    return THEM
-
-
-def exclusive_tile_intervals(events, self_label):
-    """Ranges where Meet marked exactly one remote participant as speaking."""
-    ignore = _ignore_names(events, self_label)
-    id_labels = _id_labels(events)
-    ordered, bounds = _event_bounds(events)
-    raw = []
-    for event, (begin, finish) in zip(ordered, bounds):
-        names = _names_at(event, ignore, id_labels)
-        if len(names) != 1:
-            continue
-        raw.append({"start": begin, "end": finish, "speaker": names[0]})
-    return _merge_named_intervals(raw)
-
-
-def _merge_named_intervals(raw):
-    merged = []
-    for item in raw:
-        if (
-            merged
-            and merged[-1]["speaker"] == item["speaker"]
-            and float(item["start"]) <= float(merged[-1]["end"]) + 0.35
-        ):
-            merged[-1]["end"] = max(float(merged[-1]["end"]), float(item["end"]))
-            continue
-        merged.append(
-            {"start": float(item["start"]), "end": float(item["end"]), "speaker": item["speaker"]}
-        )
-    return merged
-
-
-def _score_clusters(cluster_segments, intervals):
-    scores = {}
-    for segment in cluster_segments:
-        cluster = segment["cluster"]
-        bucket = scores.setdefault(cluster, {})
-        for interval in intervals:
-            overlap = _interval_overlap(
-                segment["start"], segment["end"], interval["start"], interval["end"]
-            )
-            if overlap <= 0:
-                continue
-            name = interval["speaker"]
-            bucket[name] = bucket.get(name, 0.0) + overlap
-    return scores
-
-
-def _confident_name(score_map, minimum):
-    if not score_map:
-        return None
-    ranked = sorted(score_map.items(), key=lambda item: (-item[1], item[0]))
-    name, best = ranked[0]
-    second = ranked[1][1] if len(ranked) > 1 else 0.0
-    if best < minimum:
-        return None
-    if second and best < 2.0 * second:
-        return None
-    if " / " in name:
-        return None
-    return name, best
-
-
-def name_voice_clusters(voice_segments, events, self_label):
-    """Map each voice cluster to one person, or to Speaker 2, Speaker 3, ...
-
-    Captions are trusted over tiles. A name is used for at most one cluster.
-    Nothing is guessed from the roster when two people could fit: an unnamed
-    cluster stays Speaker N instead of becoming "Ada / Grace".
-    """
-    self_label = clean_name(self_label) or "You"
-    clusters = []
-    first_start = {}
-    for segment in voice_segments or []:
-        cluster = str(segment.get("cluster"))
-        if cluster not in first_start:
-            first_start[cluster] = float(segment["start"])
-            clusters.append(cluster)
-        else:
-            first_start[cluster] = min(first_start[cluster], float(segment["start"]))
-    if not clusters:
-        return {}
-    caption_scores = _score_clusters(voice_segments, live_caption_intervals(events, self_label))
-    tile_scores = _score_clusters(voice_segments, exclusive_tile_intervals(events, self_label))
-    candidates = []
-    caption_hits = set()
-    for cluster in clusters:
-        picked = _confident_name(caption_scores.get(cluster), 0.45)
-        if picked is None:
-            continue
-        name, score = picked
-        candidates.append((0, -score, cluster, name))
-        caption_hits.add(cluster)
-    for cluster in clusters:
-        if cluster in caption_hits:
-            continue
-        picked = _confident_name(tile_scores.get(cluster), 0.8)
-        if picked is None:
-            continue
-        name, score = picked
-        candidates.append((1, -score, cluster, name))
-    candidates.sort()
-    assigned = {}
-    used = set()
-    roster, _anons = remote_parties(events, self_label)
-    for _priority, _score, cluster, name in candidates:
-        canonical = name
-        for item in roster:
-            if item.casefold() == name.casefold():
-                canonical = item
+    def _overlapping(self, starts, items, start, end):
+        index = max(0, bisect.bisect_right(starts, start) - 1)
+        while index < len(items):
+            item = items[index]
+            if item[0] >= end:
                 break
-        if cluster in assigned or canonical in used or canonical in _ignore_names(events, self_label):
-            continue
-        assigned[cluster] = canonical
-        used.add(canonical)
-    unnamed = [cluster for cluster in clusters if cluster not in assigned]
-    unnamed.sort(key=lambda cluster: (first_start[cluster], cluster))
-    number = 2
-    for cluster in unnamed:
-        while f"Speaker {number}" in used:
-            number += 1
-        label = f"Speaker {number}"
-        assigned[cluster] = label
-        used.add(label)
-        number += 1
-    return assigned
+            if item[1] > start:
+                yield item
+            index += 1
+
+    def caption_at(self, start, end):
+        totals = {}
+        for begin, finish, speaker in self._overlapping(self.caption_starts, self.captions, start, end):
+            totals[speaker] = totals.get(speaker, 0.0) + min(end, finish) - max(start, begin)
+        return _dominant(totals)
+
+    def active_at(self, start, end):
+        totals = {}
+        for begin, finish, names, _self in self._overlapping(self.starts, self.spans, start, end):
+            if not names:
+                continue
+            share = (min(end, finish) - max(start, begin)) / float(len(names))
+            for name in names:
+                totals[name] = totals.get(name, 0.0) + share
+        return _dominant(totals)
+
+    def self_active_share(self, start, end):
+        """(fraction of [start, end) Meet showed the local user, ... a remote person)."""
+        span = max(end - start, 0.01)
+        mine = theirs = 0.0
+        for begin, finish, names, self_active in self._overlapping(self.starts, self.spans, start, end):
+            overlap = min(end, finish) - max(start, begin)
+            if self_active:
+                mine += overlap
+            if names:
+                theirs += overlap
+        return mine / span, theirs / span
+
+    def nearest_speaker(self, moment, limit=NEAREST_SPEAKER_SECONDS):
+        if not self.exclusive:
+            return ""
+        index = bisect.bisect_left(self.exclusive_mids, moment)
+        best = ""
+        distance = limit
+        for candidate in (index - 1, index):
+            if 0 <= candidate < len(self.exclusive):
+                begin, finish, names, _self = self.exclusive[candidate]
+                gap = 0.0 if begin <= moment <= finish else min(abs(moment - begin), abs(moment - finish))
+                if gap <= distance:
+                    distance = gap
+                    best = names[0]
+        return best
+
+    def remote_name(self, start, end):
+        """Name for one remote word, or "" when Meet does not say."""
+        name = self.caption_at(start, end)
+        if name:
+            return name
+        if self.in_gap(start, end):
+            # Meet showed nothing. With one other person it can only be them.
+            if len(self.remote_people) == 1:
+                return self.remote_people[0]
+            return UNKNOWN
+        name = self.active_at(start - 0.2, end + 0.2)
+        if name:
+            return name
+        if len(self.remote_people) == 1:
+            return self.remote_people[0]
+        return self.nearest_speaker((start + end) / 2.0)
+
+    def mixed_name(self, start, end, self_label):
+        """Name for a word in a single mixed recording (local user included)."""
+        mine, theirs = self.self_active_share(start - 0.2, end + 0.2)
+        if mine > 0 and mine >= theirs:
+            return self_label
+        return self.remote_name(start, end)
 
 
-def cluster_for_interval(start, end, voice_segments, snap=0.45):
-    """Cluster id with the greatest overlap, else the nearest within `snap`."""
-    if not voice_segments:
-        return None
-    start = float(start)
-    end = float(end)
-    if end <= start:
-        end = start + 0.01
-    best = None
-    best_overlap = 0.0
-    for segment in voice_segments:
-        overlap = _interval_overlap(start, end, segment["start"], segment["end"])
-        if overlap > best_overlap or (
-            overlap == best_overlap
-            and overlap > 0
-            and best is not None
-            and float(segment["start"]) < float(best["start"])
-        ):
-            best = segment
-            best_overlap = overlap
-    if best is not None and best_overlap > 0:
-        return str(best["cluster"])
-    midpoint = (start + end) / 2.0
-    nearest = None
-    distance = float(snap) + 1.0
-    limit = float(snap)
-    for segment in voice_segments:
-        if midpoint < float(segment["start"]):
-            gap = float(segment["start"]) - midpoint
-        elif midpoint > float(segment["end"]):
-            gap = midpoint - float(segment["end"])
-        else:
-            gap = 0.0
-        if gap > limit:
-            continue
-        if nearest is None or gap < distance or (
-            gap == distance and float(segment["start"]) < float(nearest["start"])
-        ):
-            distance = gap
-            nearest = segment
-    if nearest is None:
-        return None
-    return str(nearest["cluster"])
-
-
-def caption_speaker_for_interval(start, end, intervals, minimum=0.05):
-    """Remote caption speaker covering this span, when one person dominates."""
-    totals = {}
-    for interval in intervals or []:
-        overlap = _interval_overlap(start, end, interval["start"], interval["end"])
-        if overlap <= 0:
-            continue
-        name = interval["speaker"]
-        totals[name] = totals.get(name, 0.0) + overlap
+def _dominant(totals):
+    """The one name clearly ahead of the rest, else ""."""
     if not totals:
         return ""
     ranked = sorted(totals.items(), key=lambda item: (-item[1], item[0]))
     name, best = ranked[0]
     second = ranked[1][1] if len(ranked) > 1 else 0.0
-    if best < minimum:
-        return ""
-    if second and best < 2.0 * second:
+    if best <= 0.02 or (second and best < 2.0 * second):
         return ""
     return name
 
 
-def _overlap_fraction(left, right):
-    lo = max(float(left["start"]), float(right["start"]))
-    hi = min(float(left["end"]), float(right["end"]))
-    if hi <= lo:
-        return 0.0
-    span = min(float(left["end"]) - float(left["start"]), float(right["end"]) - float(right["start"]))
-    if span <= 0:
-        return 0.0
-    return (hi - lo) / span
+def detect_self_by_audio(timeline, self_envelope, others_envelope, hz=ALIGN_HZ):
+    """Meet name whose speaking highlight matches the microphone, not the remote track.
 
-
-def _similar(left, right):
-    aa = clean_text(left).lower()
-    bb = clean_text(right).lower()
-    if not aa or not bb:
-        return False
-    if aa == bb:
-        return True
-    if len(aa) > 12 and (aa in bb or bb in aa):
-        return True
-    return SequenceMatcher(None, aa, bb).ratio() >= BLEED_SIMILARITY
-
-
-def _unnamed(speaker, self_label):
-    if not speaker or speaker in (THEM, REMOTE) or speaker == self_label:
-        return True
-    parts = [part.strip() for part in str(speaker).split(" / ")]
-    return all(part in ("", THEM, REMOTE, self_label) for part in parts)
-
-
-ECHO_WINDOW_SECONDS = 3.0
-ECHO_MIN_WORDS = 4
-ECHO_COVERAGE = 0.9
-
-
-def _words(text):
-    return re.findall(r"[a-z0-9']+", clean_text(text).lower())
-
-
-def _is_echo_of(self_segment, remote_segment):
-    """True when the microphone line is near-verbatim speaker bleed of a remote line.
-
-    Bleed shows up at or after the remote line starts, and no later than a few
-    seconds after it ends. Nearly every word of the microphone line (in
-    order) must be in the remote line; a short or loosely similar reply is
-    kept.
+    Used only when no Meet name matched self_name / self_aliases. The local
+    user is the one person Meet highlights while the remote track is quiet.
+    Returns "" unless exactly one name fits clearly.
     """
-    try:
-        start = float(self_segment["start"])
-        r_start = float(remote_segment["start"])
-        r_end = float(remote_segment["end"])
-    except (KeyError, TypeError, ValueError):
-        return False
-    if start < r_start - 0.5 or start > r_end + ECHO_WINDOW_SECONDS:
-        return False
-    mine = _words(self_segment.get("text"))
-    theirs = _words(remote_segment.get("text"))
-    if len(mine) < ECHO_MIN_WORDS or not theirs:
-        return False
-    matched = sum(block.size for block in SequenceMatcher(None, mine, theirs, autojunk=False).get_matching_blocks())
-    return matched / len(mine) >= ECHO_COVERAGE
+    np = _numpy()
+    if np is None or self_envelope is None or others_envelope is None:
+        return ""
+    mic = _speech_mask(self_envelope)
+    remote = _speech_mask(others_envelope)
+    frames = min(mic.size, remote.size)
+    scores = {}
+    for begin, finish, names, _self in timeline.spans:
+        lo = int(max(0.0, begin) * hz)
+        hi = min(frames, int(finish * hz))
+        if hi <= lo:
+            continue
+        for name in names:
+            entry = scores.setdefault(name, [0, 0.0, 0.0])
+            entry[0] += hi - lo
+            entry[1] += float(mic[lo:hi].sum())
+            entry[2] += float(remote[lo:hi].sum())
+    candidates = []
+    remote_rates = {}
+    for name, (count, on_mic, on_remote) in scores.items():
+        if count < 20 * hz:
+            continue
+        remote_rates[name] = on_remote / count
+        if on_mic / count >= 0.4 and on_remote / count <= 0.25:
+            candidates.append(name)
+    if len(candidates) != 1:
+        return ""
+    picked = candidates[0]
+    others = [rate for name, rate in remote_rates.items() if name != picked]
+    if others and min(others) < 2.0 * remote_rates[picked] + 0.1:
+        return ""
+    return picked
 
 
-def resolve_cross_talk(self_segments, remote_segments, self_label):
-    """Drop a duplicate when the same words landed on both tracks.
+# --- alignment --------------------------------------------------------------
 
-    A named remote line wins over the microphone copy (speaker bleed), also
-    when the copy is a near-verbatim repeat that arrives within a few
-    seconds without overlapping it much (see `_is_echo_of`).
-    An unnamed remote line loses to the microphone (sidetone / echo).
+
+def _best_lag(reference, moving, max_lag):
+    """Lag L (frames) maximising corr(reference[n], moving[n + L]), and that correlation."""
+    np = _numpy()
+    n = min(reference.size, moving.size)
+    a = reference[:n].astype(np.float64)
+    b = moving[:n].astype(np.float64)
+    best = (0, 0.0)
+    for lag in range(-max_lag, max_lag + 1):
+        if lag >= 0:
+            x = a[: n - lag]
+            y = b[lag:]
+        else:
+            x = a[-lag:]
+            y = b[: n + lag]
+        if x.size < 10 * ALIGN_HZ:
+            continue
+        x = x - x.mean()
+        y = y - y.mean()
+        denom = float(np.linalg.norm(x) * np.linalg.norm(y))
+        if denom <= 0:
+            continue
+        value = float(np.dot(x, y)) / denom
+        if value > best[1]:
+            best = (lag, value)
+    return best
+
+
+BLEED_HZ = 50
+
+
+def _fine_structure(envelope, hz):
+    """Log envelope minus its 1 s moving average: syllables, not turn-taking."""
+    np = _numpy()
+    log = np.log1p(envelope.astype(np.float64))
+    width = max(1, int(hz))
+    kernel = np.ones(width) / width
+    return log - np.convolve(log, kernel, mode="same")
+
+
+def measure_track_lag(self_path, others_path, hz=BLEED_HZ):
+    """`(lag_seconds, correlation, sharpness)` of the remote track against the mic.
+
+    Speaker bleed puts the remote waveform into the microphone, so the two
+    tracks share syllable-level structure at exactly one lag. Turn-taking
+    (people alternating) also correlates, but only broadly; requiring a
+    sharp peak at syllable resolution keeps that from being read as a lag.
+    Returns `(0.0, corr, sharpness)` when there is no clear bleed.
     """
-    drop_self = set()
-    drop_remote = set()
-    for index, segment in enumerate(self_segments):
-        for other_index, other in enumerate(remote_segments):
-            if (
-                not _unnamed(other.get("speaker"), self_label)
-                and _is_echo_of(segment, other)
-            ):
-                drop_self.add(index)
-                continue
-            if _overlap_fraction(segment, other) < BLEED_OVERLAP:
-                continue
-            if not _similar(segment.get("text"), other.get("text")):
-                continue
-            if _unnamed(other.get("speaker"), self_label):
-                drop_remote.add(other_index)
-            else:
-                drop_self.add(index)
-    kept_self = [segment for index, segment in enumerate(self_segments) if index not in drop_self]
-    kept_remote = [segment for index, segment in enumerate(remote_segments) if index not in drop_remote]
-    return kept_self, kept_remote
+    np = _numpy()
+    if np is None:
+        return 0.0, 0.0, 0.0
+    mic = track_envelope(self_path, hz)
+    remote = track_envelope(others_path, hz)
+    if mic is None or remote is None:
+        return 0.0, 0.0, 0.0
+    n = min(mic.size, remote.size)
+    if n < 20 * hz:
+        return 0.0, 0.0, 0.0
+    a = _fine_structure(mic[:n], hz)
+    b = _fine_structure(remote[:n], hz)
+    max_lag = int(ALIGN_MAX_LAG_SECONDS * hz)
+    size = 1
+    while size < 2 * n:
+        size *= 2
+    a = (a - a.mean()) / (a.std() or 1.0)
+    b = (b - b.mean()) / (b.std() or 1.0)
+    spectrum = np.fft.irfft(np.conj(np.fft.rfft(a, size)) * np.fft.rfft(b, size), size)
+    lags = np.concatenate([np.arange(0, max_lag + 1), np.arange(-max_lag, 0)])
+    values = np.concatenate([spectrum[: max_lag + 1], spectrum[size - max_lag :]])
+    overlap = n - np.abs(lags)
+    corr = values / np.maximum(overlap, 1)
+    best = int(np.argmax(corr))
+    peak = float(corr[best])
+    lag = int(lags[best])
+    away = np.abs(lags - lag) > int(0.5 * hz)
+    rest = float(np.max(np.abs(corr[away]))) if away.any() else 0.0
+    sharpness = peak / rest if rest > 0 else float("inf")
+    if peak >= TRACK_LAG_MIN_CORRELATION and sharpness >= TRACK_LAG_MIN_SHARPNESS:
+        return lag / float(hz), peak, sharpness
+    return 0.0, peak, sharpness
 
 
-def _segment_tokens(segment, speaker, track):
-    words = segment.get("words") or []
-    usable = []
-    for word in words:
+def _indicator(timeline, frames, hz, want_self):
+    np = _numpy()
+    out = np.zeros(frames, dtype=np.float32)
+    for begin, finish, names, self_active in timeline.spans:
+        if (self_active if want_self else bool(names)):
+            lo = int(max(0.0, begin) * hz)
+            hi = min(frames, int(finish * hz))
+            if hi > lo:
+                out[lo:hi] = 1.0
+    return out
+
+
+def estimate_alignment(self_path, others_path, timeline, hz=ALIGN_HZ):
+    """`(remote_track_lag, meet_timeline_lag, details)` in seconds.
+
+    remote_track_lag: how late audio-others.wav runs against the microphone
+    (`measure_track_lag`). With headphones there is no bleed and it stays 0.
+
+    meet_timeline_lag: how late the Meet speaking highlights run against the
+    corrected remote audio (and the local user's highlight against the mic).
+    """
+    np = _numpy()
+    details = {}
+    if np is None:
+        return 0.0, 0.0, {"reason": "numpy unavailable"}
+    max_lag = int(ALIGN_MAX_LAG_SECONDS * hz)
+    track_lag = 0.0
+    if self_path and others_path:
+        track_lag, corr, sharpness = measure_track_lag(self_path, others_path)
+        details["remote_track_correlation"] = round(corr, 3)
+        details["remote_track_sharpness"] = round(min(sharpness, 99.0), 2)
+    self_envelope = track_envelope(self_path, hz) if self_path else None
+    others_envelope = track_envelope(others_path, hz) if others_path else None
+    timeline_lag = 0.0
+    if timeline is not None and timeline.spans:
+        candidates = []
+        if others_envelope is not None:
+            shift = int(round(track_lag * hz))
+            remote = _speech_mask(others_envelope)
+            remote = remote[shift:] if shift >= 0 else np.concatenate([np.zeros(-shift, dtype=np.float32), remote])
+            lag, corr = _best_lag(remote, _indicator(timeline, remote.size, hz, False), max_lag)
+            details["remote_highlight_correlation"] = round(corr, 3)
+            candidates.append((corr, lag))
+        if self_envelope is not None:
+            mic = _speech_mask(self_envelope)
+            indicator = _indicator(timeline, mic.size, hz, True)
+            if indicator.sum() >= 10 * hz:
+                lag, corr = _best_lag(mic, indicator, max_lag)
+                details["self_highlight_correlation"] = round(corr, 3)
+                candidates.append((corr, lag))
+        if candidates:
+            corr, lag = max(candidates)
+            if corr >= TIMELINE_LAG_MIN_CORRELATION:
+                timeline_lag = lag / float(hz)
+    return track_lag, timeline_lag, details
+
+
+def _shift_segments(segments, seconds):
+    if not seconds:
+        return segments
+    moved = []
+    for segment in segments or []:
+        item = dict(segment)
+        item["start"] = float(segment.get("start", 0.0)) - seconds
+        item["end"] = float(segment.get("end", item["start"])) - seconds
+        if segment.get("words"):
+            words = []
+            for word in segment["words"]:
+                entry = dict(word)
+                entry["start"] = float(word.get("start", item["start"])) - seconds
+                entry["end"] = float(word.get("end", entry["start"])) - seconds
+                words.append(entry)
+            item["words"] = words
+        moved.append(item)
+    return moved
+
+
+# --- words, bleed, turns ----------------------------------------------------
+
+
+def _tokens(text):
+    return re.findall(r"[a-z0-9']+", clean_text(text).lower().replace("-", " "))
+
+
+def _words_of(segment):
+    """Timed words of a Whisper segment (one pseudo-word when there are none)."""
+    words = []
+    for word in segment.get("words") or []:
         text = clean_text(word.get("text") or word.get("word"))
         if not text:
             continue
-        usable.append(
+        words.append(
             {
                 "start": float(word.get("start", segment.get("start", 0.0))),
                 "end": float(word.get("end", segment.get("end", 0.0))),
                 "text": text,
             }
         )
-    if not usable:
-        text = clean_text(segment.get("text"))
-        if not text:
-            return []
-        return [
-            {
-                "start": float(segment.get("start", 0.0)),
-                "end": float(segment.get("end", 0.0)),
-                "text": text,
-                "speaker": speaker,
-                "track": track,
-            }
-        ]
-    tokens = []
-    for word in usable:
-        tokens.append(
-            {
-                "start": word["start"],
-                "end": word["end"],
-                "text": word["text"],
-                "speaker": speaker,
-                "track": track,
-            }
-        )
-    return tokens
+    if words:
+        return words
+    text = clean_text(segment.get("text"))
+    if not text:
+        return []
+    start = float(segment.get("start", 0.0))
+    return [{"start": start, "end": float(segment.get("end", start)), "text": text}]
+
+
+def remove_bleed(self_segments, remote_words, timeline=None):
+    """Microphone words with the remote words that are not repeats of them.
+
+    `remote_words` are the (time-corrected) remote track's words. A run of
+    at least BLEED_MIN_RUN microphone words that appears, in order, among
+    the remote words within a couple of seconds is speaker bleed. A run of
+    two counts too while Meet shows a remote person, not the local user,
+    speaking. Returns `(kept_words, removed_count)`.
+    """
+    remote_words = sorted(remote_words or [], key=lambda word: float(word["start"]))
+    remote_starts = [float(word["start"]) for word in remote_words]
+    kept = []
+    removed = 0
+    for segment in self_segments or []:
+        words = _words_of(segment)
+        if not words:
+            continue
+        seg_start = words[0]["start"]
+        seg_end = words[-1]["end"]
+        lo = bisect.bisect_left(remote_starts, seg_start - BLEED_WINDOW_SECONDS)
+        hi = bisect.bisect_right(remote_starts, seg_end + BLEED_WINDOW_SECONDS)
+        theirs = []
+        for word in remote_words[lo:hi]:
+            theirs.extend(_tokens(word.get("text") or word.get("word")))
+        mine = []
+        owner = []
+        for index, word in enumerate(words):
+            for token in _tokens(word["text"]):
+                mine.append(token)
+                owner.append(index)
+        bleed = set()
+        if mine and theirs:
+            matcher = SequenceMatcher(None, mine, theirs, autojunk=False)
+            for block in matcher.get_matching_blocks():
+                if block.size >= BLEED_MIN_RUN:
+                    bleed.update(owner[block.a : block.a + block.size])
+                elif block.size == 2 and timeline is not None:
+                    first = words[owner[block.a]]
+                    last = words[owner[block.a + 1]]
+                    mine_share, theirs_share = timeline.self_active_share(first["start"], last["end"])
+                    if theirs_share > 0.5 and mine_share == 0:
+                        bleed.update(owner[block.a : block.a + 2])
+        survivors = [word for index, word in enumerate(words) if index not in bleed]
+        # A remainder of one or two stray words between bleed is Whisper
+        # noise from the same echo, not something the user said.
+        if bleed and (len(survivors) < 2 or len(survivors) < 0.25 * len(words)):
+            removed += len(words)
+            continue
+        if timeline is not None:
+            survivors = [
+                word
+                for word in survivors
+                if not _echo_by_timeline(word, timeline, remote_words, remote_starts)
+            ]
+            survivors = _drop_uncovered_fragments(survivors, timeline, remote_words, remote_starts)
+        removed += len(words) - len(survivors)
+        kept.extend(survivors)
+    return kept, removed
+
+
+UNCOVERED_FRAGMENT_WORDS = 4
+
+
+def _remote_overlaps(start, end, remote_words, remote_starts, slack=0.2):
+    index = bisect.bisect_left(remote_starts, start - BLEED_WINDOW_SECONDS)
+    while index < len(remote_words) and remote_starts[index] <= end + slack:
+        if float(remote_words[index]["end"]) >= start - slack:
+            return True
+        index += 1
+    return False
+
+
+def _drop_uncovered_fragments(words, timeline, remote_words, remote_starts):
+    """Short mic fragments inside remote speech, where Meet sent no samples.
+
+    When the extension goes quiet mid-call (layout change, hidden tiles) the
+    highlight check above cannot run. A run of at most a few mic words, every
+    one of them while the remote track is talking, is then leftover echo.
+    Longer runs are kept: they are more likely you talking over someone.
+    """
+    if not words:
+        return words
+    runs = [[words[0]]]
+    for word in words[1:]:
+        if float(word["start"]) - float(runs[-1][-1]["end"]) <= TURN_GAP_SECONDS:
+            runs[-1].append(word)
+        else:
+            runs.append([word])
+    kept = []
+    for run in runs:
+        start, end = float(run[0]["start"]), float(run[-1]["end"])
+        uncovered = timeline.in_gap(start, end)
+        if (
+            uncovered
+            and len(run) <= UNCOVERED_FRAGMENT_WORDS
+            and all(_remote_overlaps(float(w["start"]), float(w["end"]), remote_words, remote_starts) for w in run)
+        ):
+            continue
+        kept.extend(run)
+    return kept
+
+
+def _echo_by_timeline(word, timeline, remote_words, remote_starts):
+    """A microphone word Meet says you were not speaking, while the remote side was.
+
+    Whisper often hears the echo differently from the clean remote track
+    ("the beady" for "the BD pipeline"), so the wording does not match. Meet's
+    highlight still says who talked: you were silent, a remote person was
+    speaking, and the remote track has words at that moment.
+    """
+    start, end = float(word["start"]), float(word["end"])
+    mine, theirs = timeline.self_active_share(start - 0.3, end + 0.3)
+    if mine > 0 or theirs < 0.6:
+        return False
+    index = bisect.bisect_left(remote_starts, start - BLEED_WINDOW_SECONDS)
+    while index < len(remote_words) and remote_starts[index] <= end + 0.5:
+        other = remote_words[index]
+        if float(other["end"]) >= start - 0.5:
+            return True
+        index += 1
+    return False
+
+
+def name_remote_words(remote_segments, timeline, fallback):
+    """Every remote word with a speaker. Highlight flicker is smoothed out."""
+    words = []
+    for segment in remote_segments or []:
+        words.extend(_words_of(segment))
+    words.sort(key=lambda word: word["start"])
+    for word in words:
+        name = timeline.remote_name(word["start"], word["end"]) if timeline is not None else ""
+        word["speaker"] = name or fallback
+    return smooth_speakers(words)
+
+
+def smooth_speakers(words, flicker_seconds=FLICKER_SECONDS, flicker_words=FLICKER_WORDS):
+    """Short runs between other speakers take a neighbour's name."""
+    if len(words) < 3:
+        return words
+    runs = []
+    for index, word in enumerate(words):
+        if runs and runs[-1][0] == word["speaker"]:
+            runs[-1][2] = index
+        else:
+            runs.append([word["speaker"], index, index])
+    changed = True
+    while changed and len(runs) > 2:
+        changed = False
+        for position in range(len(runs)):
+            name, first, last = runs[position]
+            duration = words[last]["end"] - words[first]["start"]
+            count = last - first + 1
+            if name == UNKNOWN:
+                continue  # never filled in from a neighbouring name
+            generic = name in (REMOTE, THEM)
+            if not generic and (duration > flicker_seconds or count > flicker_words):
+                continue
+            before = runs[position - 1] if position > 0 else None
+            after = runs[position + 1] if position + 1 < len(runs) else None
+            if before and before[0] == UNKNOWN:
+                before = None
+            if after and after[0] == UNKNOWN:
+                after = None
+            if not before and not after:
+                continue
+            if before and after and before[0] == after[0]:
+                target = before[0]
+            elif generic:
+                # Unattributed words take the side that is a real name, if any.
+                options = [run for run in (before, after) if run and run[0] not in (REMOTE, THEM)]
+                if not options:
+                    continue
+                target = max(options, key=lambda run: run[2] - run[1])[0]
+            else:
+                options = [run for run in (before, after) if run]
+                target = max(options, key=lambda run: run[2] - run[1])[0]
+            if target == name:
+                continue
+            runs[position][0] = target
+            changed = True
+        merged = []
+        for run in runs:
+            if merged and merged[-1][0] == run[0]:
+                merged[-1][2] = run[2]
+            else:
+                merged.append(run)
+        runs = merged
+    for name, first, last in runs:
+        for index in range(first, last + 1):
+            words[index]["speaker"] = name
+    return words
 
 
 def group_turns(tokens, gap=TURN_GAP_SECONDS):
@@ -983,172 +1200,83 @@ def group_turns(tokens, gap=TURN_GAP_SECONDS):
     return groups
 
 
-def align_tracks(self_segments, remote_segments, events, self_label, voice_segments=None):
-    """Label microphone segments as `self_label` and remote segments from captions.
+def align_tracks(self_segments, remote_segments, events, self_label, self_aliases=(), timeline=None):
+    """Label microphone words `self_label` and remote words from Meet.
 
-    Captions name the remote stretch when they cover it. A single active tile
-    is next, then Remote. `voice_segments`, when diarization was turned on,
-    replace that with one name per voice and still never a combined label.
+    Returns `(turns, bleed_removed)`.
     """
     self_label = clean_name(self_label) or "You"
-    id_labels = _id_labels(events)
-    caption_intervals = live_caption_intervals(events, self_label)
-    voice_names = None
-    if voice_segments:
-        voice_names = name_voice_clusters(voice_segments, events, self_label)
-
-    def name_remote(start, end):
-        if voice_names:
-            cluster = cluster_for_interval(start, end, voice_segments)
-            if cluster is not None and voice_names.get(cluster):
-                return voice_names[cluster]
-        return label_remote_interval(
-            start,
-            end,
-            events,
-            self_label,
-            caption_intervals,
-            id_labels,
-            mixed=False,
-        )
-
-    remote_labeled = []
-    for segment in remote_segments or []:
-        text = clean_text(segment.get("text"))
-        words = segment.get("words") or []
-        if words:
-            named_words = []
-            for word in words:
-                word_text = clean_text(word.get("text") or word.get("word"))
-                if not word_text:
-                    continue
-                start = float(word.get("start", segment.get("start", 0.0)))
-                end = float(word.get("end", segment.get("end", 0.0)))
-                named_words.append(
-                    {
-                        "start": start,
-                        "end": end,
-                        "text": word_text,
-                        "speaker": name_remote(start, end),
-                    }
-                )
-            if not named_words:
-                continue
-            # Majority name is what cross-talk compares; words keep their own.
-            speaker = name_remote(
-                float(segment.get("start", named_words[0]["start"])),
-                float(segment.get("end", named_words[-1]["end"])),
-            )
-            remote_labeled.append(
-                {
-                    "start": float(segment.get("start", named_words[0]["start"])),
-                    "end": float(segment.get("end", named_words[-1]["end"])),
-                    "text": text or " ".join(word["text"] for word in named_words),
-                    "speaker": speaker,
-                    "words": named_words,
-                    "track": "others",
-                }
-            )
-            continue
-        if not text:
-            continue
-        start = float(segment.get("start", 0.0))
-        end = float(segment.get("end", start))
-        remote_labeled.append(
-            {
-                "start": start,
-                "end": end,
-                "text": text,
-                "speaker": name_remote(start, end),
-                "track": "others",
-            }
-        )
-
-    self_plain = []
-    for segment in self_segments or []:
-        text = clean_text(segment.get("text"))
-        if not text and not segment.get("words"):
-            continue
-        self_plain.append(dict(segment, text=text, speaker=self_label, track="self"))
-
-    kept_self, kept_remote = resolve_cross_talk(self_plain, remote_labeled, self_label)
+    if timeline is None:
+        timeline = MeetTimeline(events, self_keys(events, self_label, self_aliases)) if events else None
+    fallback = REMOTE if timeline is not None and len(timeline.remote_people) > 1 else THEM
+    if timeline is not None and len(timeline.remote_people) == 1:
+        fallback = timeline.remote_people[0]
+    if timeline is not None:
+        timeline.gaps(_last_word_end(self_segments, remote_segments))
+    remote_words = name_remote_words(remote_segments, timeline, fallback)
+    self_words, removed = remove_bleed(self_segments, remote_words, timeline)
     tokens = []
-    for segment in kept_self:
-        tokens.extend(_segment_tokens(segment, self_label, "self"))
-    for segment in kept_remote:
-        words = segment.get("words") or []
-        if words and all(word.get("speaker") for word in words):
-            for word in words:
-                tokens.append(
-                    {
-                        "start": float(word["start"]),
-                        "end": float(word["end"]),
-                        "text": word["text"],
-                        "speaker": word["speaker"],
-                        "track": "others",
-                    }
-                )
+    for word in self_words:
+        tokens.append(dict(word, speaker=self_label, track="self"))
+    for word in remote_words:
+        tokens.append(dict(word, track="others"))
+    return _with_gap_markers(group_turns(tokens), timeline), removed
+
+
+def _last_word_end(*segment_lists):
+    end = 0.0
+    for segments in segment_lists:
+        for segment in segments or []:
+            for word in _words_of(segment):
+                end = max(end, float(word["end"]))
+    return end
+
+
+def gap_marker_texts(start, end):
+    return (
+        "--- Speaker names unavailable from {0} to {1}: Meet showed no participant tiles "
+        "(tab switched, someone presenting, or a layout change). Other participants' lines "
+        "until then are labeled Unknown. ---".format(format_timestamp(start), format_timestamp(end)),
+        "--- Speaker names available again ---",
+    )
+
+
+def _with_gap_markers(turns, timeline):
+    """Insert a line where Meet names stopped and where they came back.
+
+    Only for gaps in which some remote line actually became Unknown. On a
+    call with one other person nothing is lost, so no marker is added.
+    """
+    if timeline is None or not getattr(timeline, "_gaps", None):
+        return turns
+    out = list(turns)
+    for start, end in timeline._gaps:
+        if not any(
+            turn.get("speaker") == UNKNOWN and start <= float(turn["start"]) < end for turn in turns
+        ):
             continue
-        tokens.extend(_segment_tokens(segment, segment.get("speaker") or THEM, "others"))
-    return group_turns(tokens)
+        lost, back = gap_marker_texts(start, end)
+        out.append({"start": start, "end": start, "text": lost, "speaker": "", "track": MARKER_TRACK})
+        out.append({"start": end, "end": end, "text": back, "speaker": "", "track": MARKER_TRACK})
+    out.sort(key=lambda item: (item["start"], 0 if item.get("track") == MARKER_TRACK else 1, item["end"]))
+    return out
 
 
-def align_mixed(segments, events, self_label):
-    """Label a single mixed recording. Captions, then one tile, never "A / B"."""
+def align_mixed(segments, events, self_label, self_aliases=()):
+    """Label a single mixed recording from the Meet timeline (self included)."""
     self_label = choose_self_label(self_label, events)
-    id_labels = _id_labels(events)
-    caption_intervals = live_caption_intervals(events, self_label)
+    timeline = MeetTimeline(events, self_keys(events, self_label, self_aliases))
+    timeline.gaps(_last_word_end(segments))
+    fallback = REMOTE if len(timeline.remote_people) > 1 else THEM
     tokens = []
     for segment in segments or []:
-        words = segment.get("words") or []
-        if words:
-            for word in words:
-                text = clean_text(word.get("text") or word.get("word"))
-                if not text:
-                    continue
-                start = float(word.get("start", segment.get("start", 0.0)))
-                end = float(word.get("end", segment.get("end", 0.0)))
-                tokens.append(
-                    {
-                        "start": start,
-                        "end": end,
-                        "text": text,
-                        "speaker": label_remote_interval(
-                            start,
-                            end,
-                            events,
-                            self_label,
-                            caption_intervals,
-                            id_labels,
-                            mixed=True,
-                        ),
-                        "track": "mix",
-                    }
-                )
-            continue
-        text = clean_text(segment.get("text"))
-        if not text:
-            continue
-        start = float(segment.get("start", 0.0))
-        end = float(segment.get("end", start))
-        tokens.append(
-            {
-                "start": start,
-                "end": end,
-                "text": text,
-                "speaker": label_remote_interval(
-                    start,
-                    end,
-                    events,
-                    self_label,
-                    caption_intervals,
-                    id_labels,
-                    mixed=True,
-                ),
-                "track": "mix",
-            }
-        )
-    return group_turns(tokens)
+        for word in _words_of(segment):
+            name = timeline.mixed_name(word["start"], word["end"], self_label) or fallback
+            tokens.append(dict(word, speaker=name, track="mix"))
+    return _with_gap_markers(group_turns(smooth_speakers(tokens)), timeline)
+
+
+# --- output -----------------------------------------------------------------
 
 
 def format_timestamp(seconds):
@@ -1174,49 +1302,36 @@ def render_transcript(segments, labeled=True):
     return "\n".join(lines)
 
 
-def _split_speakers(speaker):
-    return [part.strip() for part in str(speaker).split(" / ") if part.strip()]
-
-
 def _is_generic(name):
-    return name in ("", THEM, REMOTE) or name.startswith("Speaker ")
+    return name in ("", THEM, REMOTE, UNKNOWN, UNATTRIBUTED) or str(name).startswith("Speaker ")
 
 
-def participant_list(self_label, segments, events):
-    """self label first, then roster order, then anyone who actually spoke."""
+def participant_list(self_label, segments, timeline=None):
+    """self label first, then who Meet listed, then anyone else who spoke."""
     self_label = clean_name(self_label) or "You"
-    observed = meet_self_name(events)
     names = [self_label]
-    for event in events or []:
-        for name in event.get("participants") or []:
-            if not name or name == observed or name == self_label or name in names:
-                continue
-            if name in (THEM, REMOTE):
-                continue
-            names.append(name)
-    for segment in segments or []:
-        for part in _split_speakers(segment.get("speaker")):
-            if part in (THEM, REMOTE) or part in names:
-                continue
-            names.append(part)
+    folded = {fold_name(self_label)}
+    candidates = list(timeline.remote_people) if timeline is not None else []
+    candidates += [segment.get("speaker") for segment in segments or []]
+    for name in candidates:
+        key = fold_name(name)
+        if not name or _is_generic(name) or key in folded:
+            continue
+        if timeline is not None and timeline.is_self(name):
+            continue
+        folded.add(key)
+        names.append(name)
     return names
 
 
-def classify_source(segments, events, used_tracks, used_mix, self_label=""):
-    labels = []
-    for segment in segments or []:
-        labels.extend(_split_speakers(segment.get("speaker")))
-    self_labels = {clean_name(self_label), clean_name(meet_self_name(events))}
-    self_labels.discard("")
-    remote = [
-        label
-        for label in labels
-        if label and label not in self_labels and not _is_generic(label)
+def classify_source(segments, timeline, used_tracks, used_mix, self_label=""):
+    named = [
+        segment.get("speaker")
+        for segment in segments or []
+        if not _is_generic(segment.get("speaker")) and segment.get("speaker") != self_label
     ]
-    if remote and events:
+    if named and timeline is not None:
         return "meet"
-    if any(str(label).startswith("Speaker ") for label in labels):
-        return "diarized"
     if used_tracks:
         return "tracks"
     if used_mix:
@@ -1224,31 +1339,32 @@ def classify_source(segments, events, used_tracks, used_mix, self_label=""):
     return "plain"
 
 
-def build_document(segments, events, self_label, source, diarization=None):
+def build_document(segments, events, self_label, source, timeline=None, alignment=None):
     rounded = []
     for segment in segments or []:
         rounded.append(
             {
                 "start": round(float(segment["start"]), 3),
                 "end": round(float(segment["end"]), 3),
-                "speaker": segment.get("speaker") or THEM,
+                "speaker": segment.get("speaker") or ("" if segment.get("track") == MARKER_TRACK else THEM),
                 "text": clean_text(segment.get("text")),
                 "track": segment.get("track") or "",
             }
         )
-        if segment.get("voice"):
-            rounded[-1]["voice"] = segment["voice"]
-    observed = meet_self_name(events)
     document = {
         "self_name": self_label,
-        "meet_self_name": observed or None,
-        "participants": participant_list(self_label, rounded, events),
+        "meet_self_name": meet_self_name(events) or None,
+        "participants": participant_list(self_label, rounded, timeline),
         "speaker_source": source,
         "limits": list(SPEAKER_LIMITS),
         "segments": rounded,
     }
-    if diarization:
-        document["diarization"] = diarization
+    if alignment:
+        document["alignment"] = alignment
+    gaps = getattr(timeline, "_gaps", None) if timeline is not None and events else None
+    if gaps:
+        # Where Meet said nothing about who spoke (see gap markers in the text).
+        document["meet_gaps"] = [{"start": round(a, 3), "end": round(b, 3)} for a, b in gaps]
     status = caption_status(events)
     if status:
         document["captions"] = status
@@ -1280,7 +1396,7 @@ def speaker_webhook_fields(folder):
             {
                 "start": round(start, 3),
                 "end": round(end, 3),
-                "speaker": segment.get("speaker") or THEM,
+                "speaker": segment.get("speaker") or ("" if segment.get("track") == MARKER_TRACK else THEM),
                 "text": clean_text(segment.get("text")),
             }
         )
@@ -1296,22 +1412,33 @@ def speaker_webhook_fields(folder):
     source = document.get("speaker_source")
     if source:
         fields["speaker_source"] = str(source)
-    speaker_map = document.get("speaker_map")
-    if isinstance(speaker_map, dict) and speaker_map:
-        fields["speaker_map"] = {
-            str(label): {
-                "display": entry.get("display"),
-                "name": entry.get("name"),
-                "confidence": entry.get("confidence"),
-                "status": entry.get("status"),
-                "evidence": list(entry.get("evidence") or [])[:5],
-            }
-            for label, entry in speaker_map.items()
-            if isinstance(entry, dict)
-        }
     if document.get("warning"):
         fields["warning"] = str(document["warning"])
     return fields
+
+
+def record_session_roster(folder, timeline, captions=""):
+    """Write who Meet showed (other than the local user) and the caption state."""
+    if timeline is None:
+        return
+    from meeting_notes.session import read_status, update_status
+
+    status = read_status(folder) or {}
+    merged = []
+    for name in list(status.get("meet_participants") or []) + list(timeline.remote_people):
+        text = clean_name(name)
+        if text and not timeline.is_self(text) and fold_name(text) not in {fold_name(n) for n in merged}:
+            merged.append(text)
+    changes = {"meet_participants": merged}
+    if captions in ("on", "off"):
+        changes["captions_enabled"] = captions == "on"
+    try:
+        update_status(folder, changes)
+    except OSError:
+        pass
+
+
+# --- entry point ------------------------------------------------------------
 
 
 def _existing_track(folder, name):
@@ -1328,116 +1455,13 @@ def _existing_track(folder, name):
     return path
 
 
-def _needs_remote_diarization(events, self_label):
-    names, anons = remote_parties(events, self_label)
-    return len(names) + len(anons) >= 2
-
-
-def active_remote_speakers(events, self_label, minimum_seconds=3.0):
-    """Remote people Meet showed as the only active speaker for a while."""
-    totals = {}
-    for interval in exclusive_tile_intervals(events, self_label):
-        name = interval["speaker"]
-        totals[name] = totals.get(name, 0.0) + max(0.0, float(interval["end"]) - float(interval["start"]))
-    return [name for name, seconds in sorted(totals.items()) if seconds >= minimum_seconds]
-
-
-def _utterance_timeline(folder, others_segments, models_dir=None, min_clusters=1):
-    """Voices on the remote track from Whisper utterances (sherpa-onnx).
-
-    Returns `(segments, diarization, embeddings)` or None when the neural
-    backend is not installed, so callers fall back to the older path.
-    """
+def _audio_start_epoch(folder):
     try:
-        from meeting_notes.diarize import diarize_utterances, sherpa_available
-    except Exception:
+        with open(os.path.join(folder, "status.json"), "r", encoding="utf-8") as handle:
+            value = json.load(handle).get("audio_start_epoch")
+        return float(value) if value is not None else None
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
-    if not sherpa_available(models_dir):
-        return None
-    others = _existing_track(folder, OTHERS_TRACK)
-    if not others:
-        return None, {"backend": None, "clusters": 0, "reason": "no remote audio track"}, {}
-    spans = []
-    for segment in others_segments or []:
-        try:
-            spans.append((float(segment["start"]), float(segment["end"])))
-        except (KeyError, TypeError, ValueError):
-            continue
-    try:
-        result = diarize_utterances(others, spans, models_dir=models_dir, min_clusters=min_clusters)
-    except Exception as exc:
-        return None, {"backend": None, "clusters": 0, "reason": " ".join(str(exc).split())[:180]}, {}
-    segments = result.get("segments") or []
-    if not segments:
-        return None, {"backend": None, "clusters": 0, "reason": result.get("reason") or "no voices"}, {}
-    clusters = sorted({segment["cluster"] for segment in segments})
-    return segments, {"backend": result.get("backend"), "clusters": len(clusters)}, result.get("embeddings") or {}
-
-
-def _voice_timeline(folder, events, self_label, diarize, diarize_backend, diarize_max_speakers, hf_token, diarizer):
-    """Cluster the remote mix only when diarization was explicitly turned on.
-
-    A two-person call (one remote name) does not go through this. The default
-    path never imports the diarizer, so numpy and the model packages stay
-    optional.
-    """
-    if not diarize:
-        return None, None
-    if not _needs_remote_diarization(events, self_label):
-        return None, None
-    others = _existing_track(folder, OTHERS_TRACK)
-    if not others:
-        return None, {
-            "backend": None,
-            "clusters": 0,
-            "reason": "no remote audio track",
-        }
-    if diarizer is None:
-        from meeting_notes.diarize import diarize_wav
-
-        def diarizer(path):
-            return diarize_wav(
-                path,
-                backend=diarize_backend,
-                hf_token=hf_token,
-                max_speakers=diarize_max_speakers,
-            )
-
-    try:
-        result = diarizer(others)
-    except Exception as exc:
-        text = " ".join(str(exc).split())
-        token = str(hf_token or "").strip()
-        if token and token in text:
-            text = text.replace(token, "***")
-        return None, {"backend": None, "clusters": 0, "reason": text[:180] or "diarization failed"}
-    segments = []
-    backend = "custom"
-    reason = ""
-    if isinstance(result, dict):
-        backend = result.get("backend") or "custom"
-        reason = str(result.get("reason") or "")
-        result = result.get("segments") or []
-    if result:
-        for item in result:
-            if not isinstance(item, dict):
-                continue
-            try:
-                start = float(item["start"])
-                end = float(item["end"])
-            except (TypeError, ValueError, KeyError):
-                continue
-            cluster = str(item.get("cluster") if item.get("cluster") is not None else "")
-            if cluster and end > start:
-                segments.append({"start": start, "end": end, "cluster": cluster})
-    if not segments:
-        return None, {
-            "backend": None,
-            "clusters": 0,
-            "reason": reason or "diarization unavailable",
-        }
-    clusters = sorted({segment["cluster"] for segment in segments})
-    return segments, {"backend": str(backend), "clusters": len(clusters)}
 
 
 def produce_transcript(
@@ -1446,12 +1470,7 @@ def produce_transcript(
     enabled,
     transcribe_plain,
     transcribe_paths,
-    diarize=False,
-    diarize_backend="auto",
-    diarize_max_speakers=8,
-    hf_token="",
-    diarizer=None,
-    naming=None,
+    self_aliases=(),
 ):
     """Return `(text, document_or_none)`.
 
@@ -1464,8 +1483,7 @@ def produce_transcript(
     if not enabled:
         return transcribe_plain(audio), None
 
-    events = load_speaker_events(os.path.join(folder, SPEAKER_LOG))
-    self_label = choose_self_label(self_name, events)
+    events = load_speaker_events(os.path.join(folder, SPEAKER_LOG), _audio_start_epoch(folder))
     self_path = _existing_track(folder, SELF_TRACK)
     others_path = _existing_track(folder, OTHERS_TRACK)
     others_raw = os.path.join(folder, OTHERS_TRACK)
@@ -1476,288 +1494,129 @@ def produce_transcript(
         and track_is_digital_silence(others_raw)
     )
 
-    if self_path or others_path:
-        paths = []
-        roles = []
-        if self_path:
-            paths.append(self_path)
-            roles.append("self")
-        if others_path:
-            paths.append(others_path)
-            roles.append("others")
-        detailed = transcribe_paths(paths)
-        by_role = {}
-        for role, segments in zip(roles, detailed):
-            by_role[role] = segments or []
-        voice_embeddings = {}
-        utterance = None
-        if diarize and diarizer is None and by_role.get("others") and (diarize_backend or "auto") in ("auto", "sherpa"):
-            # Split at least as many remote voices as Meet's active-speaker
-            # signal showed, so two people never share one voice label.
-            heard = len(active_remote_speakers(events, self_label))
-            utterance = _utterance_timeline(
-                folder, by_role.get("others"), (naming or {}).get("models_dir"), min_clusters=max(1, heard)
-            )
-        if utterance is not None:
-            voice_segments, diarization, voice_embeddings = utterance
-        else:
-            voice_segments, diarization = _voice_timeline(
-                folder,
-                events,
-                self_label,
-                diarize,
-                diarize_backend,
-                diarize_max_speakers,
-                hf_token,
-                diarizer,
-            )
-        labeled = align_tracks(
-            by_role.get("self") or [],
-            by_role.get("others") or [],
-            events,
-            self_label,
-            voice_segments=voice_segments,
-        )
-        source = classify_source(
-            labeled, events, used_tracks=True, used_mix=False, self_label=self_label
-        )
-        if remote_capture_failed:
-            for segment in labeled:
-                if segment.get("speaker") in (self_label, "", None):
-                    segment["speaker"] = UNATTRIBUTED
-            source = "mic-only"
-        naming_report = None
-        if naming is not None and not remote_capture_failed and by_role.get("others"):
-            labeled, naming_report = apply_naming(
-                folder, labeled, voice_segments, voice_embeddings, events, self_label, naming
-            )
-            if naming_report and naming_report.get("named"):
-                source = "named"
-        document = build_document(labeled, events, self_label, source, diarization=diarization)
-        if naming_report:
-            document["speaker_map"] = naming_report["speaker_map"]
-            document["speaker_naming"] = {
-                key: value for key, value in naming_report.items() if key not in ("speaker_map", "named")
-            }
-        if remote_capture_failed:
-            document["warning"] = MIC_ONLY_WARNING
-            print("Warning: " + MIC_ONLY_WARNING, file=sys.stderr)
-        return render_transcript(labeled, labeled=True), document
+    if not (self_path or others_path):
+        if events:
+            detailed = transcribe_paths([audio])
+            segments = detailed[0] if detailed else []
+            self_label = choose_self_label(self_name, events)
+            labeled = align_mixed(segments, events, self_label, self_aliases)
+            timeline = MeetTimeline(events, self_keys(events, self_label, self_aliases))
+            timeline.gaps(_last_word_end(segments))
+            source = classify_source(labeled, timeline, used_tracks=False, used_mix=True, self_label=self_label)
+            record_session_roster(folder, timeline, caption_status(events))
+            document = build_document(labeled, events, self_label, source, timeline)
+            return render_transcript(labeled, labeled=True), document
+        return transcribe_plain(audio), None
 
+    paths = []
+    roles = []
+    if self_path:
+        paths.append(self_path)
+        roles.append("self")
+    if others_path:
+        paths.append(others_path)
+        roles.append("others")
+    detailed = transcribe_paths(paths)
+    by_role = {role: segments or [] for role, segments in zip(roles, detailed)}
+
+    timeline = None
+    alignment = None
+    self_meet_name = ""
     if events:
-        detailed = transcribe_paths([audio])
-        segments = detailed[0] if detailed else []
-        labeled = align_mixed(segments, events, self_label)
-        source = classify_source(
-            labeled, events, used_tracks=False, used_mix=True, self_label=self_label
-        )
-        document = build_document(labeled, events, self_label, source)
-        return render_transcript(labeled, labeled=True), document
+        keys = self_keys(events, self_name, self_aliases)
+        timeline = MeetTimeline(events, keys)
+        self_env = track_envelope(self_path) if self_path else None
+        others_env = track_envelope(others_path) if others_path else None
+        track_lag, timeline_lag, details = estimate_alignment(self_path, others_path, timeline)
+        if timeline_lag:
+            timeline = timeline.shifted(timeline_lag)
+        if not any(fold_name(name) in keys for name in _all_meet_names(events)):
+            # No Meet name matched self_name / self_aliases or the self flag.
+            # Find the local user's tile from the audio instead.
+            shift = int(round(track_lag * ALIGN_HZ))
+            corrected = None
+            if others_env is not None:
+                corrected = others_env[shift:] if shift >= 0 else others_env
+            found = detect_self_by_audio(timeline, self_env, corrected)
+            if found:
+                keys = set(keys) | {fold_name(found)}
+                timeline = MeetTimeline(timeline.events, keys)
+                self_meet_name = found
+        else:
+            for name in _all_meet_names(events):
+                if fold_name(name) in keys and fold_name(name) != fold_name(self_name):
+                    self_meet_name = name
+                    break
+        alignment = {
+            "remote_track_lag_seconds": round(track_lag, 2),
+            "meet_timeline_lag_seconds": round(timeline_lag, 2),
+        }
+        alignment.update(details)
+        if self_meet_name:
+            alignment["self_meet_name"] = self_meet_name
+        by_role["others"] = _shift_segments(by_role.get("others"), track_lag)
 
-    return transcribe_plain(audio), None
-
-
-VOICES_JSON = "voices.json"
-
-
-def _voice_labels(voice_segments, events, self_label):
-    """{label shown in the transcript: cluster id} for diarized voices."""
-    if not voice_segments:
-        return {}
-    names = name_voice_clusters(voice_segments, events, self_label)
-    return {label: cluster for cluster, label in names.items()}
-
-
-def record_session_roster(folder, events, self_label, status=None):
-    """Write who Meet showed and whether captions were on into status.json.
-
-    `meet_participants` is what the watcher knew when the recording started
-    (often only the local user); the live speakers.jsonl samples see everyone
-    who joined later. Returns the merged participant list.
-    """
-    if not events:
-        return list((status or {}).get("meet_participants") or [])
-    from meeting_notes.session import update_status
-
-    merged = []
-    for name in list((status or {}).get("meet_participants") or []) + remote_parties(events, self_label)[0]:
-        text = clean_name(name)
-        if text and text.casefold() not in {item.casefold() for item in merged}:
-            merged.append(text)
-    changes = {"meet_participants": merged}
-    captions = caption_status(events)
-    if captions in ("on", "off"):
-        changes["captions_enabled"] = captions == "on"
-    try:
-        update_status(folder, changes)
-    except OSError:
-        pass
-    return merged
-
-
-def apply_naming(folder, labeled, voice_segments, voice_embeddings, events, self_label, naming):
-    """Replace "Speaker N" with names where the evidence supports it.
-
-    `naming` keys (all optional): self_aliases, known_people, organizations,
-    calendar (an object with calendar_json_path / calendar_ics_url),
-    profiles_path, update_profiles (bool), status (status.json dict).
-    Returns `(turns, report)`.
-    """
-    from meeting_notes import speaker_naming as sn
-
-    naming = naming or {}
-    status = naming.get("status")
-    if status is None:
-        try:
-            with open(os.path.join(folder, "status.json"), "r", encoding="utf-8") as handle:
-                status = json.load(handle)
-        except (OSError, ValueError):
-            status = {}
-    aliases = list(naming.get("self_aliases") or []) + [self_label]
-    status = dict(status, meet_participants=record_session_roster(folder, events, self_label, status))
-    title = status.get("window_title") or ""
-    title_roster = sn.names_from_window_title(title, aliases, naming.get("organizations") or ())
-    calendar_entries, event_title = [], None
-    calendar = naming.get("calendar")
-    if calendar is not None:
-        try:
-            from meeting_notes.calendar_roster import calendar_roster
-
-            calendar_entries, event_title = calendar_roster(status, calendar)
-        except Exception:
-            calendar_entries, event_title = [], None
-    if event_title and not title_roster:
-        title_roster = sn.names_from_window_title(event_title, aliases, naming.get("organizations") or ())
-    meet_names, _anons = remote_parties(events, self_label)
-    for name in status.get("meet_participants") or []:
-        text = " ".join(str(name).split())
-        if text and text.casefold() not in {n.casefold() for n in meet_names}:
-            meet_names.append(text)
-    meet_roster = [sn.roster_entry(name, "meet-participants") for name in meet_names]
-    channel_roster = sn.slack_channel_roster(title, sn.parse_channel_rosters(naming.get("slack_channel_rosters") or ""))
-    roster = sn.merge_roster(
-        calendar_entries, sn.load_roster_file(folder), meet_roster, title_roster, channel_roster, self_aliases=aliases
-    )
-    roster_complete = bool(calendar_entries) or any(
-        entry.get("source") in ("slack-dm", "slack-group-dm", "roster-file", "meet-participants") for entry in roster
-    )
-
-    label_cluster = _voice_labels(voice_segments, events, self_label)
-    profiles = None
-    voice_matches = {}
-    if naming.get("profiles_path") is not False:
-        try:
-            from meeting_notes.voice_profiles import VoiceProfiles
-
-            profiles = VoiceProfiles(naming.get("profiles_path") or None)
-        except Exception:
-            profiles = None
-    label_embedding = {}
-    for label, cluster in label_cluster.items():
-        vector = (voice_embeddings or {}).get(str(cluster))
-        if vector:
-            label_embedding[label] = vector
-            if profiles is not None:
-                voice_matches[label] = profiles.match(vector)
-
-    known = list(naming.get("known_people") or [])
-    if profiles is not None:
-        known += profiles.names()
-    speaker_map, turns = sn.resolve_speakers(
-        labeled,
+    self_label = choose_self_label(self_name, events, self_meet_name)
+    if timeline is None:
+        # No Meet samples (Slack Huddle, extension missing). A participant list
+        # the user gave (`reprocess --participants`) with exactly one other
+        # person names that side of a 1:1 call. Nothing else is inferred.
+        listed = _listed_remote_people(folder, self_label, self_aliases)
+        if len(listed) == 1:
+            timeline = MeetTimeline(
+                [{"t": 0.0, "participants": listed, "active": [], "captions": []}],
+                self_keys([], self_label, self_aliases),
+            )
+    labeled, removed = align_tracks(
+        by_role.get("self") or [],
+        by_role.get("others") or [],
+        events,
         self_label,
-        roster=roster,
-        self_aliases=aliases,
-        known_people=known,
-        voice_matches=voice_matches,
-        roster_complete=roster_complete,
+        self_aliases,
+        timeline=timeline,
     )
-
-    session = os.path.basename(os.path.abspath(folder))
-    voices = {}
-    for label, vector in label_embedding.items():
-        entry = speaker_map.get(label) or {}
-        voices[label] = {"cluster": label_cluster.get(label), "embedding": vector, "name": entry.get("name")}
-        if (
-            profiles is not None
-            and naming.get("update_profiles", True)
-            and entry.get("status") == "confirmed"
-            and float(entry.get("confidence") or 0) >= 0.85
-        ):
-            profiles.update(entry["name"], vector, session=session)
-    if profiles is not None and naming.get("update_profiles", True) and voices:
-        try:
-            profiles.save()
-        except OSError:
-            pass
-    if voices:
-        try:
-            from meeting_notes.atomic_io import atomic_write_json
-
-            atomic_write_json(os.path.join(folder, VOICES_JSON), {"voices": voices})
-        except OSError:
-            pass
-    named = any(
-        entry.get("status") == "confirmed" and entry.get("display") != self_label
-        for entry in speaker_map.values()
-    )
-    report = {
-        "speaker_map": speaker_map,
-        "named": named,
-        "roster": [{"name": e["name"], "source": e["source"]} for e in roster],
-        "calendar_event": event_title,
-        "window_title": title,
-    }
-    return turns, report
+    if alignment is not None:
+        alignment["bleed_words_removed"] = removed
+    elif removed:
+        alignment = {"bleed_words_removed": removed}
+    source = classify_source(labeled, timeline, used_tracks=True, used_mix=False, self_label=self_label)
+    if source == "meet" and not events:
+        source = "participants"
+    if remote_capture_failed:
+        for segment in labeled:
+            if segment.get("speaker") in (self_label, "", None):
+                segment["speaker"] = UNATTRIBUTED
+        source = "mic-only"
+    if timeline is not None:
+        record_session_roster(folder, timeline, caption_status(events))
+    document = build_document(labeled, events, self_label, source, timeline, alignment)
+    if remote_capture_failed:
+        document["warning"] = MIC_ONLY_WARNING
+        print("Warning: " + MIC_ONLY_WARNING, file=sys.stderr)
+    return render_transcript(labeled, labeled=True), document
 
 
-def rename_voice(folder, voice, name, profiles=None):
-    """Put `name` on every line of `voice` ("Speaker 3") in a finished session.
+def _listed_remote_people(folder, self_label, self_aliases):
+    try:
+        with open(os.path.join(folder, "status.json"), "r", encoding="utf-8") as handle:
+            listed = json.load(handle).get("meet_participants") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    keys = self_keys([], self_label, self_aliases)
+    people = []
+    for name in listed:
+        name = plausible_display_name(name)
+        if name and fold_name(name) not in keys and name not in people:
+            people.append(name)
+    return people
 
-    Rewrites transcript.txt and transcript.json, marks the voice confirmed by
-    the user, and (when `profiles` is given and voices.json has an embedding)
-    saves the voice profile so the person is recognised next time.
-    """
-    from meeting_notes.atomic_io import atomic_write_json, atomic_write_text
 
-    name = clean_name(name)
-    path = os.path.join(folder, TRANSCRIPT_JSON)
-    with open(path, "r", encoding="utf-8") as handle:
-        document = json.load(handle)
-    smap = document.get("speaker_map") or {}
-    label = voice
-    if label not in smap:
-        for key, entry in smap.items():
-            if entry.get("display") == voice:
-                label = key
-                break
-    if label not in smap:
-        raise KeyError(f"no voice {voice!r} in {path}")
-    old_display = smap[label].get("display")
-    changed = 0
-    for segment in document.get("segments") or []:
-        if segment.get("voice") == label or (not segment.get("voice") and segment.get("speaker") == old_display):
-            segment["speaker"] = name
-            changed += 1
-    smap[label] = {
-        "name": name,
-        "display": name,
-        "confidence": 1.0,
-        "status": "confirmed",
-        "evidence": ["named by the user"],
-    }
-    document["speaker_map"] = smap
-    document["participants"] = participant_list(document.get("self_name"), document.get("segments"), [])
-    atomic_write_json(path, document)
-    atomic_write_text(os.path.join(folder, "transcript.txt"), render_transcript(document.get("segments"), labeled=True))
-    if profiles is not None:
-        try:
-            with open(os.path.join(folder, VOICES_JSON), "r", encoding="utf-8") as handle:
-                voices = json.load(handle).get("voices") or {}
-        except (OSError, ValueError):
-            voices = {}
-        vector = (voices.get(label) or {}).get("embedding")
-        if vector:
-            profiles.update(name, vector, session=os.path.basename(os.path.abspath(folder)))
-            profiles.save()
-    return changed
+def _all_meet_names(events):
+    names = []
+    for event in events or []:
+        for name in list(event.get("participants") or []) + list(event.get("active") or []):
+            if name and name not in names:
+                names.append(name)
+        if event.get("self") and event["self"] not in names:
+            names.append(event["self"])
+    return names

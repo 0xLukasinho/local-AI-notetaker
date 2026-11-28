@@ -42,6 +42,18 @@ dom.window.chrome = {
   },
 };
 dom.window.fetch = () => Promise.resolve({});
+// argv[3]: "" (normal), "hide" (Meet drops the tiles mid-call, as on a tab
+// switch or a presentation), or "pip" (Meet moves them into its Document
+// Picture-in-Picture window).
+const mode = process.argv[3] || "";
+const pipDom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://meet.google.com/" });
+const pipListeners = [];
+if (mode === "pip") {
+  dom.window.documentPictureInPicture = {
+    window: null,
+    addEventListener: (name, fn) => pipListeners.push(fn),
+  };
+}
 const source = fs.readFileSync(
   path.join(__dirname, "..", "..", "meeting_notes", "chrome_extension", "content.js"),
   "utf8"
@@ -52,12 +64,29 @@ dom.window.eval(source);
 dom.window.eval(source);
 
 const speaker = process.argv[2] || "1";
-const bar = dom.window.document.querySelector(`[data-participant-id="spaces/x/devices/${speaker}"] .bar`);
+const findBar = () =>
+  dom.window.document.querySelector(`[data-participant-id="spaces/x/devices/${speaker}"] .bar`) ||
+  pipDom.window.document.querySelector(`[data-participant-id="spaces/x/devices/${speaker}"] .bar`);
 let n = 0;
 const timer = setInterval(() => {
   n += 1;
-  bar.className = "bar level-" + (n % 5);
+  const bar = findBar();
+  if (bar) {
+    bar.className = "bar level-" + (n % 5);
+  }
 }, 60);
+if (mode) {
+  setTimeout(() => {
+    const grid = dom.window.document.querySelector(".grid");
+    if (mode === "hide") {
+      grid.remove();
+    } else {
+      pipDom.window.document.body.appendChild(pipDom.window.document.adoptNode(grid));
+      dom.window.documentPictureInPicture.window = pipDom.window;
+      pipListeners.forEach((fn) => fn());
+    }
+  }, 500);
+}
 setTimeout(() => {
   clearInterval(timer);
   process.stdout.write(JSON.stringify(sent[sent.length - 1] || null));

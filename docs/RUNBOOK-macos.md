@@ -9,7 +9,7 @@ scripts/install_macos.sh --check  # show state, change nothing
 
 The installer is idempotent. It never rebuilds the old helper in place, never
 edits the LaunchAgent by hand, and never prints secrets. Steps: idle check ->
-venv + package (non-editable) + sherpa-onnx -> speaker models -> capture helper
+venv + package (non-editable) -> capture helper
 built from `native/macos` and signed with a stable local identity -> config
 migration (with a backup) -> LaunchAgent via `meeting-notes watch --install`
 (ProcessType Interactive) -> `meeting-notes selftest`.
@@ -19,14 +19,14 @@ migration (with a backup) -> LaunchAgent via `meeting-notes watch --install`
 ```bash
 ~/.meeting-notes/venv/bin/meeting-notes selftest            # static checks
 ~/.meeting-notes/venv/bin/meeting-notes selftest --capture  # + real capture of a 3-voice clip
-~/.meeting-notes/venv/bin/meeting-notes selftest --e2e      # + transcribe and name the speakers
+~/.meeting-notes/venv/bin/meeting-notes selftest --e2e      # + name the speakers from a Meet timeline
 ```
 
 PASS / WARN / FAIL lines with evidence: LaunchAgent ProcessType, watcher
 heartbeat and scheduling priority (Background throttling = pri 4, lost ~50 %
 of audio on Nov 24), which helper records and its designated requirement,
-speaker models, webhook/archive/calendar settings (values never shown), and
-the last five sessions. The capture checks refuse to run while a call records.
+track sync (`--capture`: the remote track must not lag the microphone),
+webhook/archive settings (values never shown), and the last five sessions. The capture checks refuse to run while a call records.
 
 Logs: `~/.meeting-notes/watch.log` (watcher), `<session>/recorder.log`,
 `<session>/resume.log`, `~/.meeting-notes/launchd.err.log`.
@@ -82,53 +82,29 @@ the fallback usable, grant the signed helper once in System Settings >
 Privacy & Security > Screen & System Audio Recording; `selftest` shows a WARN
 until then.
 
-### Audio is kept until names are confident
+### Track sync (fixed Nov 27)
 
-WAVs are deleted only after the transcript is verified, delivered/archived,
-and every speaker in `speaker_map` is `confirmed`. Otherwise status.json gets
-`needs_relabel: true`, `unconfirmed_speakers`, and `audio_kept_reason`, and
-`meeting-notes reprocess FOLDER --participants "A, B"` can re-label it.
+The helper paced its writer by the microphone and took the same number of
+samples from the system-audio buffer. System audio starts first; the
+microphone takes seconds to deliver its first buffer, so that head start
+stayed queued for the whole call and `audio-others.wav` (and the mix) ran
+1-4 s late. The helper now drops queued system audio beyond what the
+microphone has delivered and logs `capture: first-frame-epoch=...`, which the
+recorder stores as `audio_start_epoch` in `status.json`. Older recordings are
+corrected at transcription time from the measured lag (`alignment` in
+`transcript.json`). The fix needs the helper rebuilt and re-signed:
+`scripts/install_macos.sh`, then `meeting-notes selftest --capture`.
 
 ## Speaker names
 
-Mic track = you (`self_name`). The remote track is split into voices with
-sherpa-onnx (pyannote segmentation 3.0 + WeSpeaker ResNet34 embeddings, ONNX,
-CPU, no token): each Whisper utterance gets an embedding and utterances are
-grouped by average-linkage cosine similarity. Each voice is then named from:
-
-| Source | Example | Weight |
-|---|---|---|
-| Calendar attendees (`calendar_json_path` / `calendar_ics_url`) | one remote attendee + one voice | 0.9 |
-| Meet window title | `Partnerships Sync (Alex Rivera)` | roster |
-| Slack DM / group DM title | `Mahmoud (DM) - Greek - Slack` | roster |
-| `roster.json` in the session folder | `["Alex Rivera"]` | roster |
-| Self-introduction | "Hi, this is Alex from Northwind" | 0.95 listed / 0.8 not listed |
-| Addressed by name | "Thanks, Priya" before Priya answers | 0.4 each |
-| Voice profile from earlier calls | cosine >= 0.70 | 0.75-0.95 |
-| Elimination | last voice, last attendee | 0.75 |
-
-A voice is named at confidence >= 0.7. Otherwise it is `Speaker N` or
-`Speaker N (unconfirmed: likely X)`. A name nobody said, listed or confirmed
-is never produced; nobody gets a name they addressed; your own names
-(`self_name`, `self_aliases`) never go to a remote voice. Whisper spelling
-drift ("Mahmood") is mapped to the listed spelling, and people's names are
-added to the Whisper glossary.
-
-`transcript.json` has `speaker_map` (`display`, `name`, `confidence`,
-`status`, `evidence`) and `speaker_naming` (roster and its sources);
-`status.json` has a short `speaker_map`; every transcript line carries the name.
-
-Fix or confirm a voice after the fact (also saves the voice profile):
-
-```bash
-meeting-notes voices show 2026-11-25_executive
-meeting-notes voices name 2026-11-25_executive "Speaker 3" "Mahmoud"
-meeting-notes voices list | forget NAME
-```
-
-Profiles (`~/.meeting-notes/voices/profiles.json`, 0600) hold 256-float
-embeddings only, never audio, and are updated only from confirmed voices
-(confidence >= 0.85 or named by you).
+Mic track = you (`self_name`). Remote names come only from Google Meet via
+the Chrome extension: the caption speaker (CC on), else the tile Meet
+highlights as speaking, else the only other participant. Nothing is guessed
+from voices, wording, calendars or window titles. Put your full Meet display
+name in `self_aliases` so your own tile is never a remote speaker. Details:
+README, "Speaker names". Voice profiles, `meeting-notes voices`,
+`meeting-notes models` and `meeting-notes calendar` were removed; an old
+`~/.meeting-notes/voices/` and `~/.meeting-notes/models/` can be deleted.
 
 ## Delivery and audio retention
 

@@ -22,10 +22,6 @@ def test_missing_file_keeps_manual_summary_and_watcher_notes(tmp_path):
     assert config.speaker_labels is True
     assert config.self_name == "You"
     assert config.speaker_bridge_port == 8765
-    assert config.diarize is True  # local voice split + naming is on by default
-    assert config.diarize_backend == "auto"
-    assert config.diarize_max_speakers == 8
-    assert config.hf_token == ""
     assert config.watcher_health_ping is False
 
 
@@ -100,16 +96,12 @@ def test_example_config_loads(tmp_path):
     assert config.speaker_labels is True
     assert config.self_name == "You"
     assert config.speaker_bridge_port == 8765
-    assert config.diarize is True  # local voice split + naming is on by default
-    assert config.diarize_backend == "auto"
-    assert config.diarize_max_speakers == 8
-    assert config.hf_token == ""
     assert config.watcher_health_ping is False
     assert config.watch_google_meet is True
     assert config.watch_slack_huddle is True
     assert "replace-me" in example
     assert "sk-" not in example
-    assert 'hf_token = ""' in example
+    assert "diarize" not in example
 
 
 def test_watcher_source_flags(tmp_path):
@@ -124,29 +116,26 @@ def test_watcher_source_flags(tmp_path):
     assert config.transcript_only is False
 
 
-def test_diarize_settings_and_hf_token(tmp_path):
+def test_retired_voice_and_calendar_keys_are_ignored(tmp_path):
+    # Older config files still have these lines. They must load cleanly and
+    # must not bring back voice recognition or name guessing.
     path = tmp_path / "config.toml"
     path.write_text(
         "\n".join(
             [
                 "diarize = true",
-                'diarize_backend = "builtin"',
-                "diarize_max_speakers = 4",
+                'diarize_backend = "sherpa"',
                 'hf_token = "from-file"',
+                "voice_profiles = true",
+                'calendar_json_path = "/tmp/calendar.json"',
+                'organizations = "Greek"',
+                'self_aliases = "Ada Lovelace, Ada L"',
             ]
         ),
         encoding="utf-8",
     )
-    config = load_config(path=str(path), environ={})
-    assert config.diarize is True
-    assert config.diarize_backend == "builtin"
-    assert config.diarize_max_speakers == 4
-    assert config.hf_token == "from-file"
+    config = load_config(path=str(path), environ={"HF_TOKEN": "from-env"})
+    for retired in ("diarize", "diarize_backend", "hf_token", "voice_profiles", "calendar_json_path", "organizations"):
+        assert not hasattr(config, retired)
+    assert config.self_aliases == "Ada Lovelace, Ada L"
 
-    overridden = load_config(path=str(path), environ={"HF_TOKEN": "from-env"})
-    assert overridden.hf_token == "from-env"
-
-    path.write_text('diarize_backend = "not-a-backend"\ndiarize_max_speakers = 0\n', encoding="utf-8")
-    fallback = load_config(path=str(path), environ={})
-    assert fallback.diarize_backend == "auto"
-    assert fallback.diarize_max_speakers == 8

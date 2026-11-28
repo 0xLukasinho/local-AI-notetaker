@@ -37,18 +37,34 @@ def test_silent_remote_track_fails():
     assert any(name == "remote track" and status == "FAIL" for status, name, _ in report.items)
 
 
-def test_names_judge_accepts_whisper_spelling():
+def test_names_judge_checks_each_remote_line_against_the_meet_timeline():
+    turns = [
+        {"voice": "Ralph", "start": 0.0, "end": 4.0},
+        {"voice": "Karen", "start": 4.6, "end": 9.0},
+    ]
     document = {
-        "speaker_map": {
-            "Speaker 2": {"name": "Alex", "status": "confirmed"},
-            "Speaker 3": {"name": "Mahmood", "status": "confirmed"},
-            "Speaker 4": {"name": "Ravi", "status": "confirmed"},
-        },
-        "segments": [{"speaker": "Alex", "track": "others"}],
+        "alignment": {"meet_timeline_lag_seconds": 0.0},
+        "segments": [
+            {"start": 0.2, "end": 3.8, "speaker": "Alex Chen", "track": "others"},
+            {"start": 4.8, "end": 8.5, "speaker": "Maya Patel", "track": "others"},
+            {"start": 5.0, "end": 6.0, "speaker": "Lukas", "track": "self"},
+        ],
     }
-    assert selftest.judge_names(document, selftest.Report(io.StringIO()))
-    document["speaker_map"]["Speaker 4"] = {"name": None, "status": "unknown", "display": "Speaker 4"}
-    assert not selftest.judge_names(document, selftest.Report(io.StringIO()))
+    assert selftest.judge_names(document, turns, selftest.Report(io.StringIO()))
+    document["segments"][1]["speaker"] = "Remote"
+    assert not selftest.judge_names(document, turns, selftest.Report(io.StringIO()))
+
+
+def test_meet_timeline_for_the_clip_names_who_is_playing(tmp_path):
+    from meeting_notes.speakers import load_speaker_events
+
+    turns = [{"voice": "Ralph", "start": 0.0, "end": 2.0}, {"voice": "Aman", "start": 2.5, "end": 4.0}]
+    selftest.write_meet_timeline(str(tmp_path), turns, play_started_epoch=1000.0)
+    events = load_speaker_events(str(tmp_path / "speakers.jsonl"), audio_start_epoch=999.0)
+    first = [e for e in events if e["active"]][0]
+    assert first["t"] == 1.0  # one second of audio before playback started
+    assert first["active"] == ["Alex Chen"]
+    assert any(e["active"] == ["Ravi Kumar"] for e in events)
 
 
 def test_recording_now_reads_heartbeat(tmp_path):

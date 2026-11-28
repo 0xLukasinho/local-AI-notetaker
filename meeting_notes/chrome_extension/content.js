@@ -13,7 +13,7 @@
 // elevated audio level are the signals that still mean one person.
 var PRESENCE_PORT = 8766;
 var BRIDGE_PORT = 8765;
-var SCRIPT_VERSION = "1.5.0";
+var SCRIPT_VERSION = "1.6.0";
 var AUDIO_LEVEL_FLOOR = 8;
 var BLOCKED_NAMES = [
   "mute",
@@ -96,13 +96,80 @@ function cleanLabel(text) {
   return plausibleName(cut) ? cut : "";
 }
 
+// Where the participant tiles live. Meet can move them out of the tab into
+// its Document Picture-in-Picture window (for example when you switch tabs),
+// so the tab itself is then empty. Both documents are searched.
+function pipDocument() {
+  try {
+    const pip = window.documentPictureInPicture && window.documentPictureInPicture.window;
+    if (pip && pip.document && pip.document.body) {
+      return pip.document;
+    }
+  } catch (err) {
+    // No Picture-in-Picture support, or not reachable from this world.
+  }
+  return null;
+}
+
+function tileDocuments() {
+  const docs = [document];
+  const pip = pipDocument();
+  if (pip && pip !== document) {
+    docs.push(pip);
+  }
+  return docs;
+}
+
+function allTiles() {
+  const tiles = [];
+  for (const doc of tileDocuments()) {
+    try {
+      doc.querySelectorAll("[data-participant-id]").forEach((el) => tiles.push(el));
+    } catch (err) {
+      // A document we cannot search has no tiles for us.
+    }
+  }
+  return tiles;
+}
+
+function tilesLocation() {
+  let inTab = 0;
+  try {
+    inTab = document.querySelectorAll("[data-participant-id]").length;
+  } catch (err) {
+    inTab = 0;
+  }
+  if (inTab) {
+    return "tab";
+  }
+  const pip = pipDocument();
+  if (pip) {
+    try {
+      if (pip.querySelectorAll("[data-participant-id]").length) {
+        return "pip";
+      }
+    } catch (err) {
+      return "none";
+    }
+  }
+  return "none";
+}
+
+function styleOf(el) {
+  const view = el && el.ownerDocument && el.ownerDocument.defaultView;
+  if (view && view !== window && view.getComputedStyle) {
+    return view.getComputedStyle(el);  // a tile in the Picture-in-Picture window
+  }
+  return getComputedStyle(el);
+}
+
 function thickBorder(el) {
   if (!el || !el.ownerDocument) {
     return false;
   }
   let style;
   try {
-    style = getComputedStyle(el);
+    style = styleOf(el);
   } catch (err) {
     return false;
   }
@@ -188,7 +255,7 @@ function iconText(el, text) {
     return false;
   }
   try {
-    return ICON_FONT.test(getComputedStyle(el).fontFamily || "");
+    return ICON_FONT.test(styleOf(el).fontFamily || "");
   } catch (err) {
     return false;
   }
@@ -269,10 +336,14 @@ function activityScore(id, now) {
   return times.length;
 }
 
-function watchTileActivity() {
-  if (typeof MutationObserver === "undefined" || !document.body) {
+var observedDocs = [];
+
+function watchTileActivity(doc) {
+  doc = doc || document;
+  if (typeof MutationObserver === "undefined" || !doc.body || observedDocs.indexOf(doc) !== -1) {
     return;
   }
+  observedDocs.push(doc);
   const observer = new MutationObserver((mutations) => {
     const now = Date.now();
     const seen = new Set();
@@ -302,7 +373,7 @@ function watchTileActivity() {
       }
     }
   });
-  observer.observe(document.body, {
+  observer.observe(doc.body, {
     subtree: true,
     attributes: true,
     attributeFilter: ["class", "style", "data-audio-level"],
@@ -619,13 +690,7 @@ function selfIdentity() {
     node = node.parentElement;
   }
   if (!id) {
-    let tiles = [];
-    try {
-      tiles = document.querySelectorAll("[data-participant-id]");
-    } catch (err) {
-      tiles = [];
-    }
-    for (const tile of tiles) {
+    for (const tile of allTiles()) {
       if (!markedSelf(tile)) {
         continue;
       }
@@ -711,7 +776,7 @@ function meetPresence() {
   // live call as the lobby just because the leave button's label changed.
   let tiles = 0;
   try {
-    tiles = document.querySelectorAll("[data-participant-id]").length;
+    tiles = allTiles().length;
   } catch (err) {
     tiles = 0;
   }
@@ -799,7 +864,7 @@ function captionsEnabled() {
 function collect() {
   const self = selfIdentity();
   const byId = new Map();
-  for (const el of document.querySelectorAll("[data-participant-id]")) {
+  for (const el of allTiles()) {
     const id = el.getAttribute("data-participant-id") || "";
     if (!id) {
       continue;
@@ -877,6 +942,16 @@ function collect() {
 
 var lastKey = "";
 var lastSent = 0;
+var lastParticipants = [];
+var lastSelf = "";
+
+function stillInCall() {
+  try {
+    return meetPresence().in_call === true;
+  } catch (err) {
+    return false;
+  }
+}
 
 function sample() {
   let snapshot;
@@ -885,15 +960,43 @@ function sample() {
   } catch (err) {
     return;
   }
-  if (!snapshot.inCall) {
+  const where = tilesLocation();
+  let payload;
+  if (snapshot.inCall && where !== "none") {
+    payload = {
+      active: snapshot.active,
+      participants: snapshot.participants,
+      self: snapshot.self,
+      caption_speaker: snapshot.captionSpeaker || "",
+      tiles_visible: true,
+    };
+    if (snapshot.participants.length) {
+      lastParticipants = snapshot.participants;
+    }
+    if (snapshot.self) {
+      lastSelf = snapshot.self;
+    }
+  } else if (stillInCall()) {
+    // Still in the call, but Meet shows no tiles (another layout, a
+    // presentation, a hidden tab). Say so instead of going silent, so the
+    // transcript marks this stretch as speaker unknown rather than carrying
+    // the last name forward.
+    payload = {
+      active: [],
+      participants: lastParticipants,
+      self: lastSelf,
+      caption_speaker: snapshot.captionSpeaker || "",
+      tiles_visible: false,
+    };
+  } else {
     return;
   }
-  const payload = {
-    active: snapshot.active,
-    participants: snapshot.participants,
-    self: snapshot.self,
-    caption_speaker: snapshot.captionSpeaker || "",
-  };
+  payload.tiles_where = where;
+  try {
+    payload.tab_visible = document.visibilityState !== "hidden";
+  } catch (err) {
+    payload.tab_visible = true;
+  }
   if (snapshot.captionsEnabled === true || snapshot.captionsEnabled === false) {
     payload.captions_enabled = snapshot.captionsEnabled;
   }
@@ -963,10 +1066,29 @@ if (typeof window !== "undefined") {
 
 if (!ALREADY_RUNNING && typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
   try {
-    watchTileActivity();
+    watchTileActivity(document);
   } catch (err) {
     // Without the observer, the older speaking signals still apply.
   }
+  // Meet's Picture-in-Picture window is a separate document; watch it too.
+  try {
+    if (window.documentPictureInPicture) {
+      window.documentPictureInPicture.addEventListener("enter", function () {
+        const pip = pipDocument();
+        if (pip) {
+          watchTileActivity(pip);
+        }
+      });
+    }
+  } catch (err) {}
+  setInterval(function () {
+    const pip = pipDocument();
+    if (pip) {
+      try {
+        watchTileActivity(pip);
+      } catch (err) {}
+    }
+  }, 2000);
   setInterval(sample, 400);
   setInterval(sendPresence, 3000);
   sample();

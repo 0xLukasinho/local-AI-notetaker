@@ -85,28 +85,6 @@ speaker_labels = true
 # `meeting-notes speakers` copies that port into the extension folder.
 speaker_bridge_port = 8765
 
-# Split the remote (system-audio) track into voices on this machine and put
-# names on them (calendar attendees, Meet/Slack window title, people
-# introducing themselves or being addressed by name, saved voice profiles).
-# Uses sherpa-onnx + two public ONNX models that scripts/install_macos.sh
-# downloads into ~/.meeting-notes/models. No account or token.
-diarize = true
-
-# auto: sherpa-onnx when installed, then pyannote if hf_token or HF_TOKEN is
-# set and pyannote is installed, otherwise speechbrain, resemblyzer, or a
-# built-in numpy clusterer. Also: sherpa, builtin, speechbrain, resemblyzer,
-# pyannote, off.
-diarize_backend = "auto"
-
-# Hint for pyannote. Voices that still sound different are not merged to fit.
-diarize_max_speakers = 8
-
-# Only the optional pyannote model needs this. Leave it empty and set
-# HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) in the environment instead if you can.
-# Accept the model terms at huggingface.co/pyannote/speaker-diarization-3.1
-# before the first run. Never commit a real token.
-hf_token = ""
-
 # Off by default. When true, and webhook_url is set, the watcher POSTs one
 # small JSON object if it starts after being down for more than 15 minutes
 # on the same local day. The body is {"type": "watcher-health", "down_seconds": ...}
@@ -115,24 +93,16 @@ hf_token = ""
 # was off overnight) does not send one.
 watcher_health_ping = false
 
-# --- Speaker naming --------------------------------------------------------
+# --- Speaker names --------------------------------------------------------
+# Remote names come only from Google Meet (the Chrome extension). There is no
+# voice recognition and nothing is guessed from what people say.
 # Lists are comma-separated strings.
-# Other names you go by; never given to a remote voice.
+# Other names you go by, above all your full Google Meet display name. Your
+# own Meet tile is recognised by these and never becomes a remote speaker.
 self_aliases = ""
-# People you talk to often (first names are fine). Lets "thanks, Mahmoud"
-# name a voice even without a calendar entry.
+# Extra spelling hints for Whisper (people you talk to often). Not used to
+# name anyone.
 known_people = ""
-# Who can be in a Slack channel huddle (channel: names; channel: names).
-slack_channel_rosters = ""
-# Company / product names that are never read as a person in a title.
-organizations = "Greek, greek.fi, Bebop, Base, Coinbase"
-# Calendar attendees. A JSON events file (for example one synced into Google
-# Drive) and/or the calendar's private iCal URL. The URL is a secret: keep it
-# out of git and logs.
-calendar_json_path = ""
-calendar_ics_url = ""
-# Remember the voices of confirmed people in ~/.meeting-notes/voices.
-voice_profiles = true
 
 # --- Delivery and retention -------------------------------------------------
 # Also write the complete transcript (txt, json and a .sha256) here, for

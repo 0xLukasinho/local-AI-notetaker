@@ -5,15 +5,15 @@ Checks (each prints PASS / WARN / FAIL with the evidence):
 - watcher: LaunchAgent installed with ProcessType Interactive, process alive,
   heartbeat fresh, scheduling priority not throttled;
 - helper: which capture helper records (signed or legacy+shim), its signature;
-- speaker models: sherpa-onnx and both ONNX models present;
 - config: webhook / archive settings present (values are never printed);
 - recent sessions: speaker source, kept audio, delivery;
 - `--capture`: plays a three-voice clip through the speakers and records it
   through the real capture path (record_audio, the same call the watcher
-  makes). Asserts a non-silent remote track and audio length >= 95% of wall
-  clock;
-- `--e2e`: additionally transcribes that recording and names the speakers
-  (calendar-free: names come from what is said), asserting named lines.
+  makes). Asserts a non-silent remote track, audio length >= 95% of wall
+  clock, and that the microphone and remote tracks are in sync;
+- `--e2e`: additionally writes a Meet speaker timeline for the clip's known
+  turns (what the Chrome extension would report), transcribes the recording,
+  and asserts each remote line carries the name Meet showed at that moment.
 - `--verify-signed`: runs the capture check with the signed helper and, on
   success, marks it verified so recording switches to it (no shim).
 
@@ -31,7 +31,8 @@ import wave
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 SCRIPT = os.path.join(os.path.dirname(__file__), "data", "e2e_script.txt")
-EXPECTED_NAMES = {"Alex", "Mahmoud", "Ravi"}
+# The name Meet would show for each synthetic voice in e2e_script.txt.
+VOICE_NAMES = {"Ralph": "Alex Chen", "Karen": "Maya Patel", "Aman": "Ravi Kumar"}
 
 
 class Report:
@@ -150,6 +151,7 @@ def capture_clip(folder, clip, helper=None, lead=1.5, tail=1.5):
         started = time.monotonic()
         process = recorder_mac.record_audio(output, separate_tracks=True)
         time.sleep(lead)
+        play_started = time.time()
         subprocess.run(["afplay", clip], check=True, timeout=600)
         time.sleep(tail)
         recorder_mac.stop_recording(process)
@@ -160,7 +162,7 @@ def capture_clip(folder, clip, helper=None, lead=1.5, tail=1.5):
                 os.environ.pop(env_key, None)
             else:
                 os.environ[env_key] = previous
-    result = {"wall_seconds": round(wall, 2), "tracks": {}}
+    result = {"wall_seconds": round(wall, 2), "play_started_epoch": play_started, "tracks": {}}
     for name in ("audio.wav", "audio-self.wav", "audio-others.wav"):
         path = os.path.join(folder, name)
         if os.path.isfile(path):
@@ -193,24 +195,66 @@ def judge_capture(result, report, min_ratio=0.95):
     return ok
 
 
+def judge_sync(folder, report):
+    """The remote track must not lag the microphone (the speakers leak into it)."""
+    from meeting_notes.speakers import measure_track_lag
+
+    lag, corr, sharpness = measure_track_lag(
+        os.path.join(folder, "audio-self.wav"), os.path.join(folder, "audio-others.wav")
+    )
+    if lag == 0.0 and sharpness < 2.0:
+        report.add(WARN, "track sync", f"not measurable (correlation {corr:.2f}); headphones leave no bleed to compare")
+        return True
+    if abs(lag) > 0.3:
+        report.add(FAIL, "track sync", f"remote track runs {lag:+.2f}s against the microphone; rebuild the helper (scripts/install_macos.sh)")
+        return False
+    report.add(PASS, "track sync", f"remote track {lag:+.2f}s against the microphone (correlation {corr})")
+    return True
+
+
+def write_meet_timeline(folder, turns, play_started_epoch, step=0.5):
+    """speakers.jsonl as the Chrome extension would write it for this clip."""
+    from meeting_notes.session import update_status
+
+    names = sorted(set(VOICE_NAMES.values()))
+    lines = []
+    end = max(turn["end"] for turn in turns) + 1.0
+    moment = 0.0
+    while moment <= end:
+        active = [
+            {"id": VOICE_NAMES[turn["voice"]], "name": VOICE_NAMES[turn["voice"]], "self": False}
+            for turn in turns
+            if turn["start"] <= moment < turn["end"]
+        ]
+        wall = play_started_epoch + moment
+        lines.append(
+            json.dumps(
+                {
+                    "t": moment,
+                    "wall": round(wall, 3),
+                    "active": active,
+                    "participants": [{"id": n, "name": n, "self": False} for n in names],
+                    "captions": [],
+                    "caption_speaker": "",
+                }
+            )
+        )
+        moment += step
+    with open(os.path.join(folder, "speakers.jsonl"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    update_status(folder, {"mode": "manual", "source": "selftest"})
+
+
 def name_capture(folder, config, model=None):
     """Transcribe the captured session and name its speakers. Returns (text, document)."""
     from meeting_notes import session_finish
 
-    with open(os.path.join(folder, "status.json"), "w", encoding="utf-8") as handle:
-        json.dump({"mode": "manual", "window_title": "selftest - Slack", "source": "selftest"}, handle)
     class Cfg:
         pass
 
     cfg = Cfg()
     for key, value in vars(config).items():
         setattr(cfg, key, value)
-    # Synthetic voices must never land in the real voice-profile store, and
-    # the test must not depend on (or fetch) the calendar.
-    cfg.diarize = True
-    cfg.voice_profiles = False
-    cfg.calendar_json_path = ""
-    cfg.calendar_ics_url = ""
     cfg.transcript_archive_dir = ""
     cfg.speaker_labels = True
     cfg.self_name = getattr(config, "self_name", "You")
@@ -220,23 +264,29 @@ def name_capture(folder, config, model=None):
     return text, document
 
 
-def judge_names(document, report, expected=EXPECTED_NAMES):
-    smap = document.get("speaker_map") or {}
-    confirmed = {entry.get("name") for entry in smap.values() if entry.get("status") == "confirmed"}
-    from meeting_notes.speaker_naming import similar_name
-
-    found = {name for name in expected if any(similar_name(name, (c or "").split(" ")[0]) for c in confirmed)}
-    remote_lines = [s for s in document.get("segments") or [] if s.get("track") != "self"]
-    unnamed = [s for s in remote_lines if str(s.get("speaker", "")).startswith("Speaker")]
-    detail = ", ".join(
-        f"{label} -> {entry.get('display')} ({entry.get('confidence')})" for label, entry in smap.items()
-    )
-    if found == set(expected):
+def judge_names(document, turns, report):
+    """Each remote line must carry the name of the voice playing at its midpoint."""
+    remote = [s for s in document.get("segments") or [] if s.get("track") == "others"]
+    if not remote:
+        report.add(FAIL, "named speakers", "no remote lines were transcribed")
+        return False
+    offset = (document.get("alignment") or {}).get("meet_timeline_lag_seconds") or 0.0
+    right = 0
+    for segment in remote:
+        middle = (float(segment["start"]) + float(segment["end"])) / 2.0
+        expected = ""
+        for turn in turns:
+            if turn["start"] - 0.5 <= middle - offset <= turn["end"] + 0.5:
+                expected = VOICE_NAMES[turn["voice"]]
+                break
+        if segment.get("speaker") == expected:
+            right += 1
+    share = right / float(len(remote))
+    detail = f"{right}/{len(remote)} remote lines named as Meet showed"
+    if share >= 0.8:
         report.add(PASS, "named speakers", detail)
-        if unnamed:
-            report.add(WARN, "unnamed lines", f"{len(unnamed)} remote line(s) still Speaker N")
         return True
-    report.add(FAIL, "named speakers", f"expected {sorted(expected)}, got {detail or 'nothing'}")
+    report.add(FAIL, "named speakers", detail)
     return False
 
 
@@ -309,16 +359,6 @@ def check_helper(report):
         pass
 
 
-def check_models(report):
-    from meeting_notes.diarize import model_paths, sherpa_available
-
-    if sherpa_available():
-        report.add(PASS, "speaker models", "sherpa-onnx + pyannote segmentation + WeSpeaker embedding")
-    else:
-        seg, emb = model_paths()
-        report.add(FAIL, "speaker models", f"missing (need sherpa-onnx, {seg}, {emb}); run `meeting-notes models --download`")
-
-
 def check_config(report, config):
     report.add(PASS if config.webhook_url else WARN, "webhook", "configured" if config.webhook_url else "not configured")
     archive = os.path.expanduser(config.transcript_archive_dir or "")
@@ -326,17 +366,10 @@ def check_config(report, config):
         report.add(PASS if os.path.isdir(archive) else FAIL, "transcript archive", archive)
     else:
         report.add(WARN, "transcript archive", "off (set transcript_archive_dir for a complete copy per call)")
-    report.add(PASS if config.diarize else WARN, "diarize", str(config.diarize))
-    path = os.path.expanduser(config.calendar_json_path or "")
-    if config.calendar_ics_url:
-        report.add(PASS, "calendar roster", "private iCal URL configured")
-    elif path and os.path.isfile(path):
-        age = (time.time() - os.path.getmtime(path)) / 3600.0
-        report.add(PASS if age < 48 else WARN, "calendar roster", f"{path} (updated {age:.0f} h ago)")
-    elif path:
-        report.add(WARN, "calendar roster", f"{path} not there yet: names come from titles, intros, addressing, voice profiles")
+    if not config.self_aliases and config.self_name in ("", "You"):
+        report.add(WARN, "self name", "set self_name (and self_aliases to your Meet display name) so your tile is never a remote speaker")
     else:
-        report.add(WARN, "calendar roster", "off: names come from titles, intros, addressing, voice profiles")
+        report.add(PASS, "self name", "set")
 
 
 def check_sessions(report, base=None, limit=5):
@@ -363,7 +396,6 @@ def run(args, config, out=None):
     report = Report(out)
     check_watcher(report)
     check_helper(report)
-    check_models(report)
     check_config(report, config)
     check_sessions(report)
     wants_capture = args.capture or args.e2e or args.verify_signed
@@ -393,6 +425,8 @@ def run(args, config, out=None):
             result = capture_clip(folder, clip, helper=helper)
             print(json.dumps(result, indent=1), file=report.out)
             captured = judge_capture(result, report)
+            if captured:
+                captured = judge_sync(folder, report) and captured
             if captured and args.verify_signed:
                 _write_signed_marker(helper)
                 from meeting_notes.macos_capture import retire_shim
@@ -403,10 +437,11 @@ def run(args, config, out=None):
                     note += f"; shim moved to {backup}"
                 report.add(PASS, "signed helper", note)
             if captured and args.e2e:
+                write_meet_timeline(folder, turns, result["play_started_epoch"])
                 text, document = name_capture(folder, config, model=args.model)
                 print("--- transcript ---", file=report.out)
                 print(text, file=report.out)
-                judge_names(document, report)
+                judge_names(document, turns, report)
         finally:
             if args.keep:
                 print(f"kept: {work}", file=report.out)

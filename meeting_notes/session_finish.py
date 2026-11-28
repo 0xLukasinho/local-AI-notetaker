@@ -170,28 +170,19 @@ def write_transcript(folder, config, whisper_model, language, transcribe_plain=N
 
 
 def _vocabulary_with_names(folder, config, default):
-    """Glossary plus people's names, so Whisper spells "Mahmoud" right."""
+    """Glossary plus the names Meet showed, so Whisper spells "Siobhan" right."""
     from meeting_notes.config import config_list
-    from meeting_notes.speaker_naming import names_from_window_title
 
     vocabulary = getattr(config, "whisper_vocabulary", default)
     if vocabulary is None:
         vocabulary = default
     if not str(vocabulary).strip():
         return vocabulary  # glossary turned off on purpose
-    names = config_list(getattr(config, "known_people", ""))
     status = read_status(folder) or {}
-    aliases = config_list(getattr(config, "self_aliases", "")) + [getattr(config, "self_name", "")]
-    for entry in names_from_window_title(status.get("window_title") or "", aliases, config_list(getattr(config, "organizations", ""))):
-        names.append(entry["name"])
-    try:
-        from meeting_notes.voice_profiles import VoiceProfiles
-
-        if bool(getattr(config, "voice_profiles", True)):
-            names += VoiceProfiles().names()
-    except Exception:
-        pass
-    extra = [n for n in dict.fromkeys(names) if n and n not in str(vocabulary)]
+    names = config_list(getattr(config, "known_people", ""))
+    names += [str(name) for name in status.get("meet_participants") or [] if name]
+    names.append(getattr(config, "self_name", "") or "")
+    extra = [n for n in dict.fromkeys(names) if n and n != "You" and n not in str(vocabulary)]
     if not extra:
         return vocabulary
     return str(vocabulary).rstrip(". ") + ", " + ", ".join(extra) + "."
@@ -241,35 +232,16 @@ def _transcription_slot(enabled):
 
 
 def _produce(folder, config, plain, many, produce_transcript):
+    from meeting_notes.config import config_list
+
     return produce_transcript(
         folder,
         self_name=getattr(config, "self_name", "You"),
         enabled=bool(getattr(config, "speaker_labels", True)),
         transcribe_plain=plain,
         transcribe_paths=many,
-        diarize=bool(getattr(config, "diarize", False)),
-        diarize_backend=getattr(config, "diarize_backend", "auto"),
-        diarize_max_speakers=int(getattr(config, "diarize_max_speakers", 8) or 8),
-        hf_token=getattr(config, "hf_token", "") or "",
-        naming=naming_options(config),
+        self_aliases=config_list(getattr(config, "self_aliases", "")),
     )
-
-
-def naming_options(config):
-    """What speaker naming needs from the config (no secrets are logged)."""
-    from meeting_notes.config import config_list
-
-    if not bool(getattr(config, "speaker_labels", True)):
-        return None
-    return {
-        "self_aliases": config_list(getattr(config, "self_aliases", "")),
-        "known_people": config_list(getattr(config, "known_people", "")),
-        "organizations": config_list(getattr(config, "organizations", "")),
-        "slack_channel_rosters": getattr(config, "slack_channel_rosters", "") or "",
-        "calendar": config,
-        "profiles_path": None if bool(getattr(config, "voice_profiles", True)) else False,
-        "update_profiles": bool(getattr(config, "voice_profiles", True)),
-    }
 
 
 def _write_outputs(folder, text, document, TRANSCRIPT_JSON, atomic_write_text, atomic_write_json):
@@ -283,10 +255,6 @@ def _write_outputs(folder, text, document, TRANSCRIPT_JSON, atomic_write_text, a
                 "self_name": document.get("self_name"),
                 "speaker_source": document.get("speaker_source") or "tracks",
                 "participants": document.get("participants") or [],
-                "speaker_map": {
-                    label: {"display": entry.get("display"), "confidence": entry.get("confidence"), "status": entry.get("status")}
-                    for label, entry in (document.get("speaker_map") or {}).items()
-                },
             },
         )
     return text or ""
@@ -479,37 +447,14 @@ def _archive(folder, config, log):
     return False
 
 
-def unconfirmed_speakers(folder):
-    """Labels in status.json's speaker_map that are not confidently named."""
-    status = read_status(folder) or {}
-    speaker_map = status.get("speaker_map") or {}
-    if not isinstance(speaker_map, dict):
-        return []
-    pending = []
-    for label, entry in speaker_map.items():
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("status") != "confirmed":
-            pending.append(str(entry.get("display") or label))
-    return pending
-
-
 def _retire_audio(folder, config, keep_audio, deliver, delivered, archived, log):
-    """Delete the WAVs only after a verified, confidently named transcript is stored.
-
-    A transcript with an unconfirmed or unknown speaker keeps its audio and is
-    flagged `needs_relabel`, so it can be re-labelled later (`reprocess`).
-    """
-    pending = unconfirmed_speakers(folder)
-    update_status(folder, {"needs_relabel": bool(pending), "unconfirmed_speakers": pending})
+    """Delete the WAVs only after a verified transcript is stored (and delivered)."""
     if not folder_has_audio(folder):
         return []
     if keep_audio:
         update_status(folder, {"audio_kept": True, "audio_kept_reason": "keep_audio is set"})
         return []
     ok, reason = transcript_verified(folder)
-    if ok and pending:
-        ok, reason = False, "speaker naming not confident (" + ", ".join(pending)[:120] + ")"
     if ok and deliver and bool(getattr(config, "delete_audio_requires_delivery", True)):
         if not (delivered or archived):
             ok, reason = False, "transcript not delivered or archived yet"

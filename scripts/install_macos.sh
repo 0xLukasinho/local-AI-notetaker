@@ -7,19 +7,18 @@
 #
 # What it does, in order:
 #   1. refuses to touch anything while a call is recording (waits up to 2 h);
-#   2. ~/.meeting-notes/venv: installs this repo (non-editable) + sherpa-onnx;
-#   3. downloads the two public speaker models (no token) if missing;
-#   4. builds the capture helper from native/macos and signs it with a local
+#   2. ~/.meeting-notes/venv: installs this repo (non-editable) + numpy;
+#   3. builds the capture helper from native/macos and signs it with a local
 #      code-signing identity kept in its own keychain
 #      (~/.meeting-notes/signing). The identity never changes, so the
 #      designated requirement - and therefore the macOS privacy grants - stay
 #      valid across every future rebuild. Installed beside the old helper as
 #      MeetingAudioCapture-signed.app; the old helper is never rebuilt;
-#   5. migrates config.toml (adds new keys, turns on speaker naming), with a
-#      backup; never prints secrets;
-#   6. (re)writes the LaunchAgent through `meeting-notes watch --install`
+#   4. migrates config.toml (adds new keys, comments out retired voice /
+#      calendar naming keys), with a backup; never prints secrets;
+#   5. (re)writes the LaunchAgent through `meeting-notes watch --install`
 #      (ProcessType Interactive) and restarts the watcher only when idle;
-#   7. runs `meeting-notes selftest`.
+#   6. runs `meeting-notes selftest`.
 #
 # Once `meeting-notes selftest --verify-signed` passed (needs one Allow click
 # for the signed helper), recording uses the signed helper and the old
@@ -70,25 +69,22 @@ wait_idle() {
   done
 }
 
-say_step "1/7 idle check"
+say_step "1/6 idle check"
 if recording; then echo "recording: yes"; else echo "recording: no"; fi
 [[ $CHECK == 1 ]] && { echo "--check: stopping before changes"; exit 0; }
 wait_idle
 
-say_step "2/7 Python environment (${VENV})"
+say_step "2/6 Python environment (${VENV})"
 if [[ ! -x "${PY}" ]]; then
   /usr/bin/python3 -m venv "${VENV}"
 fi
 "${PY}" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
 "${PY}" -m pip install -q --force-reinstall --no-deps "${ROOT}"
 "${PY}" -m pip install -q "${ROOT}"            # dependencies, if any are missing
-"${PY}" -m pip install -q "sherpa-onnx>=1.10" numpy
-"${PY}" -c "import meeting_notes, sherpa_onnx; print('package ok, sherpa-onnx', sherpa_onnx.__version__ if hasattr(sherpa_onnx,'__version__') else '')"
+"${PY}" -m pip install -q numpy
+"${PY}" -c "import meeting_notes, numpy; print('package ok')"
 
-say_step "3/7 speaker models"
-"${PY}" -m meeting_notes.cli models --download
-
-say_step "4/7 capture helper (stable signing identity)"
+say_step "3/6 capture helper (stable signing identity)"
 mkdir -p "${SIGN_DIR}" "${BIN}"
 chmod 700 "${SIGN_DIR}"
 if [[ ! -f "${SIGN_DIR}/keychain-password" ]]; then
@@ -154,7 +150,7 @@ fi
 codesign -d -r- "${SIGNED_APP}" 2>/dev/null | /usr/bin/grep designated || true
 security lock-keychain "${KEYCHAIN}" || true
 
-say_step "5/7 config"
+say_step "4/6 config"
 "${PY}" - <<'PYCFG'
 import os, re, shutil, time
 path = os.path.expanduser("~/.meeting-notes/config.toml")
@@ -165,8 +161,18 @@ text = open(path, encoding="utf-8").read()
 original = text
 def has(key):
     return re.search(r"(?m)^\s*%s\s*=" % re.escape(key), text) is not None
-# Speaker naming on (the old example said "leave this false").
-text = re.sub(r"(?m)^(\s*diarize\s*=\s*)false\s*$", r"\1true", text)
+# Voice diarization, voice profiles and calendar/title name guessing were
+# removed: names come from Google Meet only. Comment their keys out so the
+# file does not suggest they still do something.
+retired = ("diarize", "diarize_backend", "diarize_max_speakers", "hf_token",
+           "voice_profiles", "organizations", "calendar_json_path",
+           "calendar_ics_url", "slack_channel_rosters")
+retired_found = []
+for key in retired:
+    pattern = r"(?m)^(\s*)(%s\s*=.*)$" % re.escape(key)
+    if re.search(pattern, text):
+        retired_found.append(key)
+        text = re.sub(pattern, r"\1# retired (no longer used): \2", text)
 drive = None
 cloud = os.path.expanduser("~/Library/CloudStorage")
 if os.path.isdir(cloud):
@@ -175,13 +181,7 @@ if os.path.isdir(cloud):
             drive = os.path.join(cloud, name, "My Drive", "Meeting Transcripts")
             break
 defaults = {
-    "diarize": "true",
     "self_aliases": '""',
-    "known_people": '""',
-    "organizations": '"Greek, greek.fi, Bebop, Base, Coinbase"',
-    "calendar_json_path": '"%s"' % (os.path.join(os.path.dirname(drive), "Meeting Transcripts", "calendar.json") if drive else ""),
-    "calendar_ics_url": '""',
-    "voice_profiles": "true",
     "transcript_archive_dir": '"%s"' % (drive or ""),
     "delete_audio_requires_delivery": "true",
 }
@@ -199,11 +199,13 @@ for key, value in defaults.items():
 if text != original:
     backup = path + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
     shutil.copy2(path, backup)
+    os.chmod(backup, 0o600)  # holds the webhook token, like config.toml
     if not text.endswith("\n"):
         text += "\n"
     open(path, "w", encoding="utf-8").write(text)
     os.chmod(path, 0o600)
-    print("config updated (backup %s); added: %s" % (os.path.basename(backup), ", ".join(added) or "-"))
+    print("config updated (backup %s); added: %s; retired: %s" % (
+        os.path.basename(backup), ", ".join(added) or "-", ", ".join(retired_found) or "-"))
 else:
     print("config already current")
 if drive:
@@ -211,7 +213,7 @@ if drive:
     print("transcript archive folder:", drive)
 PYCFG
 
-say_step "6/7 LaunchAgent + watcher"
+say_step "5/6 LaunchAgent + watcher"
 wait_idle
 "${PY}" -m meeting_notes.cli watch --install
 if [[ -f "${CONTROL}/bin/.signed-helper-verified.json" ]]; then
@@ -220,7 +222,7 @@ if [[ -f "${CONTROL}/bin/.signed-helper-verified.json" ]]; then
   if [[ -d "${CONTROL}/shim" ]]; then mv "${CONTROL}/shim" "${CONTROL}/backups/shim-$(date +%Y%m%d%H%M%S)"; fi
 fi
 
-say_step "7/7 selftest"
+say_step "6/6 selftest"
 "${PY}" -m meeting_notes.cli selftest || true
 if [[ ! -f "${CONTROL}/bin/.signed-helper-verified.json" ]]; then
   cat <<MSG

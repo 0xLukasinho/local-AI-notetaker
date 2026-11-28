@@ -240,14 +240,14 @@ def test_inspect_extension_state_detects_chrome_path_mismatch(tmp_path, capsys, 
 
     state = inspect_extension_state(str(control), chrome_dir=str(chrome_dir))
     assert state["chrome_accessible"] is True
-    assert state["installed_version"] == "1.5.0"
+    assert state["installed_version"] == "1.6.0"
     assert len(state["mismatches"]) == 1
     assert state["mismatches"][0]["path_differs"] is True
     assert state["mismatches"][0]["id"] == other_id
 
     # update_loaded=True updates non-git loaded copies in place to keep the Chrome ID.
     install_extension(str(control), 8765, update_loaded=True, chrome_dir=str(chrome_dir))
-    assert json.loads((other / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.5.0"
+    assert json.loads((other / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.6.0"
 
     monkeypatch.setattr(cli, "CONTROL_DIR", str(control))
     monkeypatch.setattr("meeting_notes.extension_install._default_chrome_dir", lambda: str(chrome_dir))
@@ -257,23 +257,37 @@ def test_inspect_extension_state_detects_chrome_path_mismatch(tmp_path, capsys, 
     assert other_id in out
 
 
-def test_min_clusters_splits_voices_meet_saw_as_different_people():
-    from meeting_notes.diarize import average_linkage
+def test_samples_carry_the_wall_clock_so_they_can_be_realigned(tmp_path):
+    clock = iter([100.0, 104.0, 105.5])
+    path = tmp_path / "speakers.jsonl"
+    bridge = SpeakerBridge(str(path), port=0, clock=lambda: next(clock))
+    bridge.mark_audio_start()
+    bridge.record({"active": [{"id": "a", "name": "Ada Lovelace"}]})
+    bridge.record({"active": []})
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [line["t"] for line in lines] == [4.0, 5.5]
+    assert [line["wall"] for line in lines] == [104.0, 105.5]
+    # The capture helper says sample 0 was recorded at 103.0, three seconds
+    # after the recorder started: the timeline follows the audio.
+    events = load_speaker_events(str(path), audio_start_epoch=103.0)
+    assert [event["t"] for event in events] == [1.0, 2.5]
 
-    # Two similar voices (cosine 0.8) merge at the default threshold.
-    a = [1.0, 0.0]
-    b = [0.8, 0.6]
-    assert len(set(average_linkage([a, a, b, b]))) == 1
-    assert len(set(average_linkage([a, a, b, b], min_clusters=2))) == 2
 
-
-def test_active_remote_speakers_counts_people_meet_highlighted():
-    from meeting_notes import speakers
-
-    events = []
-    for i in range(10):
-        events.append({"t": i * 1.0, "active": ["Jordan Lee"], "participants": ["Jordan Lee", "Casey Moore"], "self": "Lukas"})
-    for i in range(10, 20):
-        events.append({"t": i * 1.0, "active": ["Casey Moore"], "participants": ["Jordan Lee", "Casey Moore"], "self": "Lukas"})
-    events = [speakers.coerce_event(e) for e in events]
-    assert speakers.active_remote_speakers(events, "Lukas") == ["Casey Moore", "Jordan Lee"]
+def test_speaker_samples_from_another_website_are_refused(tmp_path):
+    path = tmp_path / "speakers.jsonl"
+    bridge = SpeakerBridge(str(path), port=0).start()
+    try:
+        bridge.mark_audio_start()
+        data = json.dumps({"active": [{"id": "x", "name": "Mallory", "self": False}]}).encode("utf-8")
+        request = urllib.request.Request(f"http://127.0.0.1:{bridge.bound_port}/speakers", data=data, method="POST")
+        request.add_header("Content-Type", "text/plain")
+        request.add_header("Origin", "https://evil.example")
+        try:
+            urllib.request.urlopen(request, timeout=2)
+            status = 200
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+        assert status == 403
+        assert not path.exists() or "Mallory" not in path.read_text(encoding="utf-8")
+    finally:
+        bridge.stop()
