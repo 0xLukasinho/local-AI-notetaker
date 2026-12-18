@@ -70,32 +70,35 @@ uses the signed helper (no shim is loaded), and the next installer run moves
 the shim to `~/.meeting-notes/backups/`. Window-title probing keeps using the
 old helper unless the signed one also has Screen Recording.
 
-### ScreenCaptureKit fallback (TCC -3801)
+### System audio: process tap, then ScreenCaptureKit
 
-Recording uses the Core Audio process tap. If the tap delivers only digital
-silence for 15 s (often just the seconds before anyone in the call speaks),
-the helper tries ScreenCaptureKit. Without a *Screen & System Audio
-Recording* grant for `MeetingAudioCapture-signed` that fails with
-`SCStreamErrorDomain -3801` and the helper keeps the tap, which picks up the
-call as soon as Chrome plays audio. The recording is not affected. To make
-the fallback usable, grant the signed helper once in System Settings >
-Privacy & Security > Screen & System Audio Recording; `selftest` shows a WARN
-until then.
+Recording uses the Core Audio process tap. Silence does **not** trigger a
+switch: a quiet start is normal, and the tap picks up the call as soon as
+Chrome plays audio. ScreenCaptureKit is used only when
 
-### Track sync (fixed Nov 27)
+* System Audio Recording is not granted (it is then tried first), or
+* the tap cannot be created, or
+* a tap that had delivered audio dies with its device and cannot be
+  restarted (the helper restarts it up to three times per call).
 
-The helper paced its writer by the microphone and took the same number of
-samples from the system-audio buffer. System audio starts first; the
-microphone takes seconds to deliver its first buffer, so that head start
-stayed queued for the whole call and `audio-others.wav` (and the mix) ran
-1-4 s late. The helper now drops queued system audio beyond what the
-microphone has delivered and logs `capture: first-frame-epoch=...`, which the
-recorder stores as `audio_start_epoch` in `status.json`. Older recordings are
-corrected at transcription time from the measured lag (`alignment` in
-`transcript.json`). The fix needs the helper rebuilt and re-signed:
-`scripts/install_macos.sh`, then `meeting-notes selftest --capture`.
+Without a *Screen & System Audio Recording* grant for
+`MeetingAudioCapture-signed`, ScreenCaptureKit fails with
+`SCStreamErrorDomain -3801` and the helper keeps the tap.
 
-## Speaker names
+### When capture goes wrong mid-call
+
+* **Microphone stops** (the input device changed, e.g. AirPods connected):
+  the helper logs `capture-warning: the microphone stopped delivering
+  audio`, keeps recording system audio, and reopens the microphone every
+  five seconds. Look in the session's `recorder.log`.
+* **Helper exits**: the recorder notices within a second, transcribes what
+  was captured, and the watcher starts a new recording for the rest of the
+  call (up to three times per call). `status.json` gets
+  `recorder_ended_early: true`.
+* **Short recording**: when less than 85 % of the recording time ended up
+  as audio, `status.json` gets `audio_shortfall_seconds`.
+* **Crash or power loss**: WAV headers are refreshed about every five
+  seconds, so at most the last few seconds are lost.
 
 Mic track = you (`self_name`). Remote names come only from Google Meet via
 the Chrome extension: the caption speaker (CC on), else the tile Meet
@@ -114,13 +117,55 @@ README, "Speaker names". Voice profiles, `meeting-notes voices`,
 * `transcript_archive_dir` (the installer points it at
   `My Drive/Meeting Transcripts`): every call's complete `transcript.txt`,
   `transcript.json` and `transcript.sha256`, verified after writing. Its path
-  is sent as `transcript_archive_path`.
+  is sent as `transcript_archive_path`. Only watcher sessions are archived;
+  a manual `start` stays local.
+* The webhook must be `https://` and must not redirect. A redirect is a
+  failed delivery (the token is not sent on).
 * WAVs are deleted only when the transcript is verified (non-empty, has
   segments, not mic-only) **and**, for watcher calls, delivered or archived.
   Otherwise `status.json` says `audio_kept` and why, and
   `meeting-notes reprocess` can redo it.
 * A recording that transcribes to nothing is not re-transcribed on every
   watcher start any more.
+
+## Watcher
+
+* `meeting-notes watch --status` shows the watcher, its heartbeat and any
+  recording. `~/.meeting-notes/watch.log` is the log.
+* After sleep the supervisor waits up to a minute for a new heartbeat before
+  it treats the watcher as hung. A healthy watcher is no longer killed on
+  wake.
+* A watcher that restarts mid-call takes over the recording that is already
+  running. A recording left running with no call is stopped after about
+  100 s.
+* Anything the watcher prints outside its log (a crash at import, native
+  code) is in `~/.meeting-notes/watcher.stderr.log`. `watch.log` records how
+  each watcher ended (`watcher pid N ended: signal SIGKILL`).
+* A folder whose transcription fails is retried after 5, 10, 15 and 20
+  minutes, then left alone. `meeting-notes process FOLDER` retries it by
+  hand.
+* Config problems (a misspelt key, a wrong type) are logged as
+  `Config: ...` when the watcher starts. A bad value keeps its default.
+
+## Checking a transcript
+
+Each session folder holds, next to `transcript.txt`:
+
+* `transcript.json`: `alignment` says what was measured. `echo_measured`
+  (true / false / null), `bleed_words_removed`, `remote_words_by_rule` (how
+  each remote word got its name), `meet_samples_without_tiles`,
+  `single_remote_highlight_share`, `tracks_skipped_as_silent`.
+* `bleed-removed.json`: every microphone word removed as echo, with its
+  time and the rule that removed it.
+* `words.json`: what Whisper heard on each track, before naming.
+  `meeting-notes reprocess FOLDER --no-summary --names-only` names the
+  session again from this file in seconds.
+* `speakers.raw.jsonl`: the Meet samples exactly as the extension sent them
+  (caption text left out).
+
+`reprocess` keeps the earlier files as `transcript.previous.txt` / `.json`
+and, for a watcher session, sends the new transcript to the webhook and the
+archive again (`--no-deliver` to skip).
 
 ## Tests
 

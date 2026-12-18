@@ -41,6 +41,9 @@ START_REASON_FILENAME = "watch-start-reason.json"
 HEARTBEAT_INTERVAL_SECONDS = 30
 HEARTBEAT_STALE_SECONDS = 180
 HEARTBEAT_RECORDING_DEAD_SECONDS = 600
+# Before a hang-kill, how long to wait for the watcher to write a newer
+# heartbeat. One interval plus the time a slow tick can take.
+HEARTBEAT_RECHECK_SECONDS = 60
 HEALTH_PING_DOWN_SECONDS = 15 * 60
 START_REASON_MAX_AGE_SECONDS = 120
 # After a failed start at logon, wait and try again. Devices and the network
@@ -365,6 +368,11 @@ def read_watcher_recording(control_dir, is_alive=None):
         return None
     if not alive:
         return None
+    if is_alive is None:
+        from meeting_notes.session import owner_is_original
+
+        if not owner_is_original(data):
+            return None
     return data
 
 
@@ -596,6 +604,7 @@ def ensure_watcher(
     spawn=None,
     wait_until_dead=None,
     sleep=None,
+    heartbeat_recovers=None,
 ):
     """Start a detached watcher when the current one is missing or hung.
 
@@ -647,6 +656,26 @@ def ensure_watcher(
         decision.user_message = f"ensure: {decision.reason}"
         log.error(decision.user_message)
         return decision
+
+    if decision.kill and decision.heartbeat_age is not None:
+        # A heartbeat can look stale only because the machine was asleep: the
+        # file's age is wall-clock time, and this check runs the moment the
+        # Mac wakes, before the watcher has had a turn. Give it one heartbeat
+        # interval to write again before deciding it is hung.
+        beat = (read_heartbeat(control_dir) or {}).get("unix")
+        waiter = heartbeat_recovers or _heartbeat_recovers
+        if waiter(control_dir, decision.pid, beat, sleep or time.sleep):
+            decision.action = "healthy"
+            decision.kill = False
+            decision.user_message = (
+                f"ensure: watcher pid {decision.pid} wrote a new heartbeat "
+                f"(the old one was {_age_text(decision.heartbeat_age)}s old, "
+                "most likely from sleep); not restarting it"
+                f"{session_clause}"
+            )
+            decision.heartbeat_age = 0.0
+            log.info(decision.user_message)
+            return decision
 
     reason = decision.reason
     if decision.kill:
@@ -801,6 +830,25 @@ def ensure_until_running(
     return decision
 
 
+def _heartbeat_recovers(control_dir, pid, baseline_unix, sleep, wait=None):
+    """True when the watcher `pid` writes a newer heartbeat within `wait` s."""
+    total = HEARTBEAT_RECHECK_SECONDS if wait is None else float(wait)
+    waited = 0.0
+    while True:
+        current = read_heartbeat(control_dir) or {}
+        unix = current.get("unix")
+        if (
+            _as_pid(current.get("pid")) == _as_pid(pid)
+            and isinstance(unix, (int, float))
+            and (not isinstance(baseline_unix, (int, float)) or unix > baseline_unix)
+        ):
+            return True
+        if waited >= total:
+            return False
+        sleep(1.0)
+        waited += 1.0
+
+
 def _wait_until_dead(pid, is_alive, timeout=5.0, sleep=None):
     sleep = sleep or time.sleep
     deadline = time.monotonic() + float(timeout)
@@ -901,13 +949,13 @@ def spawn_watcher(control_dir, reason, spawn=None, log=None):
                     short,
                 )
             try:
-                _spawn_popen(argv, reason)
+                _spawn_popen(argv, reason, control_dir, log)
             except Exception as second:
                 raise RuntimeError(
                     f"wmi failed ({short}); detached start failed ({second})"
                 ) from second
             return "popen-fallback"
-    _spawn_popen(argv, reason)
+    _spawn_popen(argv, reason, control_dir, log)
     return "posix"
 
 
@@ -944,14 +992,76 @@ def consume_start_reason(control_dir, environ=None, now=None):
     return reason[:500]
 
 
-def _spawn_popen(argv, reason):
+WATCHER_STDERR_FILENAME = "watcher.stderr.log"
+_WATCHER_STDERR_MAX_BYTES = 512_000
+
+
+def _open_watcher_stderr(control_dir):
+    """Append handle for whatever the watcher prints outside its log file.
+
+    A crash in native code or an uncaught error at import never reaches
+    watch.log. Without this file such a death leaves no trace at all.
+    """
+    if not control_dir:
+        return None
+    path = os.path.join(control_dir, WATCHER_STDERR_FILENAME)
+    try:
+        if os.path.getsize(path) > _WATCHER_STDERR_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        pass
+    try:
+        return open(path, "ab")
+    except OSError:
+        return None
+
+
+def describe_exit(code):
+    """``exit code 1`` or ``signal SIGKILL`` for a Popen return code."""
+    if code is None:
+        return "still running"
+    if code < 0:
+        try:
+            import signal
+
+            return "signal %s" % signal.Signals(-code).name
+        except (ValueError, AttributeError):
+            return "signal %s" % -code
+    return "exit code %s" % code
+
+
+def _reap(process, log):
+    """Wait for the watcher in the background so it never lingers as a zombie.
+
+    A finished child that nobody waits for still answers ``kill(pid, 0)``,
+    so it looks alive. That made every hang-kill report failure and delayed
+    the replacement watcher.
+    """
+    import threading
+
+    def _wait():
+        try:
+            code = process.wait()
+        except Exception:
+            return
+        if log is not None:
+            try:
+                log.warning("watcher pid %s ended: %s", process.pid, describe_exit(code))
+            except Exception:
+                pass
+
+    threading.Thread(target=_wait, name="watcher-reaper", daemon=True).start()
+
+
+def _spawn_popen(argv, reason, control_dir=None, log=None):
     env = os.environ.copy()
     env[START_REASON_ENV] = " ".join(str(reason or "").split())[:500]
+    stderr = _open_watcher_stderr(control_dir)
     kwargs = {
         "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stderr": stderr if stderr is not None else subprocess.DEVNULL,
         "close_fds": True,
     }
     if sys.platform == "win32":
@@ -961,7 +1071,13 @@ def _spawn_popen(argv, reason):
         kwargs["creationflags"] = detached | create_no_window | new_group
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(argv, **kwargs)
+    try:
+        process = subprocess.Popen(argv, **kwargs)
+    finally:
+        if stderr is not None:
+            stderr.close()  # the child holds its own copy
+    _reap(process, log)
+    return process
 
 
 def _spawn_wmi(argv):

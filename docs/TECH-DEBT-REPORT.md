@@ -1,269 +1,251 @@
-# Tech-debt report and fix log: local-AI-notetaker
+# Tech-debt report: local-AI-notetaker
 
-Date: 2026-11-27. Branch: `fix/meet-names-from-extension`.
+Date: 2026-12-18. Code state: `main` at `0bd31ec` (PR #18).
+This replaces the 2026-11-27 report. The earlier text (root causes of the
+November naming bugs, list of removed modules) is in git history:
+`git show 66115e2:docs/TECH-DEBT-REPORT.md`.
 
-## TL;DR
+## How this was produced
 
-* **The Chrome extension was reading Meet correctly all along.** On the
-  2026-11-27 call it reported Ada as the active speaker in 2,272 samples
-  and Lukas in 929. The names were wrecked *after* that, by five separate
-  bugs. All five are fixed on this branch.
-* The "voice recognition" (sherpa-onnx diarization + voice profiles) and the
-  name guessing from transcript text, window titles, calendars and Slack
-  channel rosters are **removed**: about 2,000 lines of code plus their
-  tests, config keys and CLI commands. Names now come only from what Meet
-  shows.
-* Slack Huddles: yes, the names can be read, but not with the Chrome
-  extension (Slack desktop is not a web page). Options and a plan are in
-  section 4. Nothing for Slack is built yet, because it can't be checked
-  without a live huddle.
-* 296 tests pass (`python -m pytest -q`). The new pipeline was run on a real
-  10-minute excerpt of the broken call (results in 1.6).
+* Every source file was read in full: the Python package, the Swift helper,
+  the Chrome extension, the install scripts and the tests.
+* The test suite was run: 304 pass, 6 skipped (5 of the 6 are the extension
+  DOM tests, which need `jsdom` and never run on this Mac).
+* Findings were checked against real use: 33 days of `watch.log`
+  (2026-11-15 to 2026-12-18) and the 108 recorded sessions (numbers only, no
+  meeting content).
+* Each finding below marked **verified** was confirmed in the code or the
+  data. Items marked **likely** follow from the code but were not triggered.
 
----
+## Bottom line
 
-## 1. Why speaker names were wrong on the MacBook (root causes)
+The app works day to day: all 108 sessions finished and were delivered, and
+the November sync fix holds. It is not yet a safe base for major features,
+for three reasons:
 
-All numbers below come from a real 2026-11-27 1:1 call
-(87 min, Lukas + Ada Lovelace). The old transcript had three speakers:
-`Lukas`, `Lukas Müller`, and `Grace Grace`. Most remote sentences
-also appeared twice.
+1. **The background watcher is killed about three times a day by its own
+   supervisor**, and several failure paths lose a recording without retry.
+2. **Speaker naming and echo removal change the transcript in ways nobody
+   can audit or undo.** One of the fixes the last report called done has
+   never run in real use.
+3. **The foundations every feature would build on are thin**: config
+   parsing, the pipeline living inside `cli.py`, no CI, no versioned data
+   formats, and a notes step that has never run in real use.
 
-### 1.1 The capture helper shifted the remote track 1-4 s late (fixed)
+Section 2 lists the 16 items to fix first, in four work packages. Section 3
+maps them to the planned features.
 
-`native/macos/MeetingAudioCapture.swift` paces its writer by the microphone.
-Each cycle takes as many samples from the system-audio buffer as the mic has
-delivered. System audio starts first; AVAudioEngine takes a few seconds to
-deliver the first mic buffer. That head start stayed at the front of the
-system buffer **for the whole call**.
+## Fix status (branch `fix/watcher-reliability`, 2026-12-18)
 
-Measured by cross-correlating mic bleed with the remote track:
+Not yet merged or installed. 374 tests pass, including the extension DOM
+tests. Status per item of sections 2 and 4:
 
-| session | remote track late by |
-|---|---|
-| 2026-11-27 (1:1 call, 87 min) | **+3.52 s** (constant across all 87 min) |
-| 2026-11-27 (3-person call) | **+0.96 s** |
-| 2026-11-26 (call) | -0.02 s (fine) |
-
-The mixed `audio.wav` has the same problem: the remote voice appears twice,
-3.5 s apart.
-
-**Fix:**
-* Before every write, the helper drops system audio queued beyond what the
-  mic has delivered: the whole head start before the first write, then
-  anything over 0.25 s.
-* It logs `capture: first-frame-epoch=<unix time>`.
-* `recorder_mac.py` stores that as `audio_start_epoch` in `status.json`.
-
-### 1.2 The Meet timeline was stamped from process launch (fixed)
-
-`SpeakerBridge.mark_audio_start()` ran when the helper was launched, not
-when the first sample was recorded. On top of that, Meet's speaking
-highlight trails the audio. Combined, the Meet timeline ran **4.75 s late**
-against the audio, so names were applied to the wrong sentences.
-
-**Fix:**
-* Every bridge sample now carries `wall` (epoch seconds).
-* With `audio_start_epoch` known, `t` is recomputed from the wall clock.
-* For older recordings, `speakers.estimate_alignment` measures the lag by
-  correlating the Meet "remote speaking" timeline with the remote track's
-  speech, and applies it.
-
-### 1.3 Your own Meet tile was treated as a remote person (fixed)
-
-The extension never flagged the local tile as self on current Meet
-(`self` was empty in all 4,099 samples). "Lukas Müller" was therefore a
-second "remote participant". Because of the timing skew in 1.1 and 1.2,
-remote words landed in your highlight windows and were labeled with your
-name.
-
-**Fix:** a Meet name is the local user when it matches `self_name` or
-`self_aliases` (case- and accent-insensitive), or the extension's self flag.
-If none match, `detect_self_by_audio` picks the tile whose highlight lines
-up with the mic rather than the remote track. Your config already has
-`self_aliases = "Lukas Müller, ..."`. Before this change, only the
-naming code that has now been removed read that key.
-
-### 1.4 Voice profiles overrode Meet's correct name, and fed themselves (removed)
-
-The old `speaker_map` for this call said:
-
-> `Ada Lovelace` → display **"Grace Grace"**, confidence 0.95,
-> evidence: "voice matches the saved profile of Grace Grace (0.91)"
-
-"Grace Grace" was a mishearing that got "confirmed" on 2026-11-26. It was
-saved as a voice embedding, matched on every later call, re-saved each time
-(`profiles.json` lists 4 sessions), and added to Whisper's vocabulary prompt.
-A probabilistic voice match beat the ground truth on the screen. That loop
-can't be tuned safely, so it was removed (section 2).
-
-### 1.5 Mic bleed duplicated every remote sentence (fixed)
-
-On loudspeakers the mic hears the remote side. The old echo check compared
-one Whisper segment against one other segment and needed 90 % word
-coverage. Whisper cuts the two tracks into different segments, and the
-tracks were 3.5 s apart (1.1), so almost nothing matched.
-
-**Fix (`remove_bleed`):** after timing correction, each mic word is checked
-against the remote words within ±2 s:
-
-1. Mic words that repeat ≥ 3 remote words in order are removed (2 words when
-   Meet shows a remote person, not you, speaking).
-2. A mic word is also removed when Meet shows you silent, a remote person
-   speaking, and the remote track has words at that moment. Whisper often
-   hears the echo differently from the clean track ("the beady" vs "the BD
-   pipeline"), so wording alone misses it.
-
-What you say over someone else is kept, because Meet highlights you then.
-
-### 1.6 Result on the real call (10-minute excerpt, Whisper medium on MPS)
-
-| | old transcript | new pipeline |
+| Item | Status | What changed |
 |---|---|---|
-| speakers | `Lukas` 42, `Lukas Müller` 15, `Grace Grace` 23 lines | `Lukas` 27, `Ada Lovelace` 28 lines |
-| duplicated echo lines | most remote sentences | none (1,346 echo words removed) |
-| timing corrections | none | remote track 3.52 s, Meet timeline 4.75 s |
+| A1 | fixed | Before a hang-kill the supervisor waits up to 60 s for a new heartbeat. |
+| A2 | fixed | The supervisor waits on the watcher it starts, and logs how it ended. |
+| A3 | fixed | A new watcher takes over a running watch recording; one left with no call is stopped after about 100 s. |
+| A4 | fixed | A recording that fails or ends mid-call is restarted (three times per call). The recorder notices a dead helper and records `audio_shortfall_seconds`. |
+| A5 | fixed | Lock owner is checked by process start time; stop requests match by folder only; stop file is written before the status update. |
+| A6 | fixed | Watcher stderr goes to `watcher.stderr.log`; SIGTERM is handled and leaves the recording running. Cause of past deaths still unknown. |
+| A7 | fixed | A probe that times out is killed. |
+| A8 | partly | Failed folders: retry after 5 to 20 min, at most five attempts, counted in `status.json`. No webhook: old sessions are no longer re-queued. A full per-session job record is still open. |
+| B1 | fixed, untested on hardware | The helper records system audio on its own when the mic stalls and reopens the mic every 5 s. Needs a test with AirPods after install. |
+| B2 | fixed | Stop kills a helper that does not exit within 10 s. |
+| B3 | fixed | WAV header refreshed every 5 s; write errors logged; 64-bit frame counter. |
+| B4 | open | Needs a Screen Recording grant for the signed helper first (a manual step). |
+| C1 | fixed | `tiles_visible` is stored; blind stretches become Unknown. Tested through the bridge. |
+| C2 | fixed | Unattributed speech takes a neighbour's name only for up to 6 s between the same person, or 3 s / 8 words next to one. |
+| C3 | partly | Nothing is removed when no echo is measured between the tracks, or when your own tile is not identified. Repeats must be within 2 s. Every removed word is in `bleed-removed.json`. On loudspeaker calls the highlight rule still removes what you say over a remote speaker; the log now makes that measurable. |
+| C4 | fixed | The loudest 10 s decides; skipped tracks are named in `transcript.json`. |
+| C5 | partly | `words.json` and `speakers.raw.jsonl` are kept; `reprocess --names-only` re-names without Whisper. "Verified" is still "non-empty". |
+| C6 | partly | `transcript.json` has `schema_version` and health numbers; samples carry the extension version. `status.json` and `speakers.jsonl` are unversioned. |
+| D1 | partly | Unknown keys warn with a suggestion; a bad value keeps its default; escapes and table headers parse the same on every Python; any Whisper model name is accepted. Still Python 3.9. |
+| D2 | partly | CI workflow added (not yet run on GitHub). Tests cannot reach the real control folder. Branch protection is a repository setting, still off. |
+| D3 | partly | `reprocess` keeps the previous transcript and delivers the new one. The pipeline still lives in `cli.py`. |
+| D4 | fixed | Manual sessions are not archived; redirects and plain http are refused; archive runs before delivery. |
+| D5 | open | Deferred: transcript-only is the intended mode for now. |
+| D6 | partly | Installer writes `installed-from.json`; `meeting-notes --version`; installer is executable. Dependencies are still unpinned. |
+| E1 | open | Needs a change tested in a real Chrome. |
+| E3 | fixed | Names with titles and initials are accepted. |
+| E9 | partly | RUNBOOK corrected and extended. README not yet rewritten. |
+| E10 | partly | Removed in the recorder path; the one in `session_finish.py` remains. |
+| E2, E4 to E8, E11, E12 | open | |
 
-`transcript.json` now records all of this under `alignment`.
+To install: `scripts/install_macos.sh` (rebuilds and re-signs the helper),
+then `meeting-notes selftest --capture`, then reload the extension in
+`chrome://extensions` (version 1.6.1).
 
 ---
 
-## 2. What was removed
+## 1. What is working (measured)
 
-| removed | why |
+| Area | Evidence |
 |---|---|
-| `meeting_notes/diarize.py` (946 lines): sherpa-onnx, pyannote, speechbrain, resemblyzer, a built-in numpy clusterer | Voice clustering guessed who was who. Meet already knows. |
-| `meeting_notes/voice_profiles.py`, `~/.meeting-notes/voices/` store, `meeting-notes voices` | The self-reinforcing loop in 1.4. |
-| `meeting_notes/speaker_naming.py` (610 lines): names from self-introductions, "thanks, X" vocatives, elimination, window titles, Slack channel rosters | Guessing from wording. It produced names nobody had on screen. |
-| `meeting_notes/calendar_roster.py`, `calendar_sync.py`, `data/macos_calendar.jxa`, `meeting-notes calendar` | Only used as a naming roster. |
-| `meeting-notes models`, installer step that downloads ONNX models, `speakers` extra in `pyproject.toml` | No model is needed any more. |
-| "keep audio until names are confident" (`needs_relabel`, `unconfirmed_speakers`) | No confidence scores any more. Audio retention is back to: verified transcript + delivered/archived. |
-| config keys `diarize*`, `hf_token`, `voice_profiles`, `organizations`, `calendar_*`, `slack_channel_rosters` | Ignored if present. `install_macos.sh` comments them out (with a backup). |
-
-Kept: `self_aliases` (now recognises your own Meet tile) and `known_people`
-(Whisper spelling hints only).
-
-## 3. What changed (files)
-
-* `meeting_notes/speakers.py`: new naming core (`MeetTimeline`,
-  `estimate_alignment` / `measure_track_lag`, `remove_bleed`,
-  `smooth_speakers`, `detect_self_by_audio`). It went from 1,763 to 1,476
-  lines and no longer depends on the 2,000 lines of removed modules. Order
-  for a remote word: caption speaker → single highlighted tile → the only
-  other participant → nearest single highlight within 2 s → `Remote`
-  (`Them` without the extension).
-* `meeting_notes/cli.py`: `start` / `reprocess` use the same transcription
-  path as the watcher (`session_finish.write_transcript`). Before, there
-  were two diverging copies, and manual runs skipped naming options.
-* `meeting_notes/session_finish.py`, `config.py`, `selftest.py`,
-  `recorder_mac.py`, `speaker_bridge.py`: rewired as above.
-* `selftest --capture` now also checks **track sync**. `selftest --e2e`
-  writes the Meet timeline the extension would report for the test clip and
-  checks every remote line carries the name Meet showed. The old e2e test
-  checked names guessed from the clip's wording.
-* `scripts/install_macos.sh`: no sherpa/models step; retires old keys;
-  config backups are now `0600`.
-* README, RUNBOOK, `config.example.toml`: rewritten speaker sections.
-
-### To deploy on the MacBook
-
-1. `scripts/install_macos.sh`. This rebuilds and re-signs the capture helper
-   with the sync fix. The signing identity is stable, so TCC grants should
-   survive, but confirm with step 2.
-2. `~/.meeting-notes/venv/bin/meeting-notes selftest --capture` → expect
-   `[PASS] track sync`.
-3. The extension did not change, so no Chrome reload is needed.
-4. Optional, re-name past calls whose audio is still there (they are all
-   `keep_audio = true`):
-   `meeting-notes reprocess <session-folder> --no-summary`. This
-   overwrites that session's `transcript.txt` / `.json`.
-5. Optional cleanup: `rm -r ~/.meeting-notes/voices ~/.meeting-notes/models`
-   and `chmod 600 ~/.meeting-notes/config.toml.bak*`. One old backup is
-   world-readable and holds the webhook token.
+| End-to-end pipeline | 108 of 108 sessions `state: done`, `delivered: true`. No delivery or outbox errors in the log. |
+| Track sync fix (old §1.1) | Remote-track lag is -0.02 to -0.04 s in every December Meet session. Exactly one drop of queued audio per session, before the first frame. |
+| Meet timeline alignment (old §1.2) | Timeline lag 0.9 to 1.25 s, stable. `audio_start_epoch` is written on macOS. |
+| Transcription on the Mac GPU | CTranslate2 4.9.0 supports `mps` here; config uses it. |
+| Web pages cannot reach the local listeners | Origin and Host checks block cross-site posts and DNS rebinding. |
+| Secrets | No secrets in git history (all branches scanned). No token or URL in the logs. |
+| Deployed copy | Installed package and extension are byte-identical to `main`. |
+| Pure logic and tests | Debouncer, restart decision, title parsers, delivery chunking and atomic writes are small and tested with real logic. |
 
 ---
 
-## 4. Slack Huddles: can we read the names?
+## 2. Fix before building new features
 
-Yes, but not with the Chrome extension. The Slack desktop app (4.53.287
-here) is Electron, so it isn't a tab a content script can reach. Options:
+Order within a package is the suggested order of work.
 
-| option | how | pros | cons |
+### Package A: watcher reliability
+
+| # | Finding | Evidence | Fix |
 |---|---|---|---|
-| **A. macOS Accessibility (recommended)** | The signed helper sets `AXManualAccessibility` on Slack's app element (this makes Electron expose its UI tree), then reads the huddle window's participant names and, if exposed, the speaking indicator every ~0.5 s. It writes the same `speakers.jsonl` samples the Meet extension writes. | Works with the desktop app. No Slack restart, no network, no tokens. The naming pipeline is already source-agnostic. | Needs a one-time **Accessibility** grant for Meeting Audio Capture. Whether Slack exposes "who is speaking" in AX is unverified. A participant list alone already names every 1:1 huddle. |
-| B. Chromium remote debugging | Launch Slack with `--remote-debugging-port` and inject a DOM reader over CDP. The Electron fuse check shows `EnableNodeCliInspectArguments` is off, but that fuse doesn't cover the Chromium switch. Untested: Slack may still strip it. | Full DOM access, like Meet. | Slack has to be restarted with the flag. The open debug port lets **any local process** read your Slack session. Not recommended. |
-| C. Huddles in Chrome | Add `app.slack.com` to the extension and read the huddle UI like Meet. | Same code path as Meet. Also solves "Slack in a browser is not detected". | Only if you take huddles in the browser. |
+| A1 | **Waking the Mac kills a healthy watcher.** On wake or unlock, the supervisor measures the heartbeat age by wall clock before the watcher has run again. Over 180 s old means SIGKILL (`watch_guard.py:472`, `launchd_agent.py:310`). | Verified. 93 kills in 33 days, 2 of them during a recording. | After wake, wait one heartbeat interval before judging. |
+| A2 | **The killed watcher stays a zombie and counts as alive**, because the supervisor starts it and never waits on it (`watch_guard.py:964`, `session.py:364`). The restart is then delayed 30 s or more. | Verified. 71 "hang-kill failed; still alive" errors: 71 of the log's 73 errors. A test asserts this behaviour as intended. | The supervisor keeps the child handle and waits on it. Fix with A1. |
+| A3 | **A recorder left running after a watcher restart is never stopped or adopted.** The new watcher sees `active.json`, suppresses the call, and nobody writes the stop file when the call ends (`watcher.py:499-511`, `561-563`). The recorder keeps recording the room and blocks later calls. | Verified in code. Consistent with the 2026-11-17 incident. | On start, adopt a live watch-mode recorder from `active.json`. |
+| A4 | **A recording that fails to start or dies mid-call is not retried** (`watcher.py:537-541`, `657-663`). Nothing watches the capture helper after its first 0.6 s (`recorder_mac.py:175`), so the recorder can sit through a whole meeting writing nothing. | Verified in code. | Poll the helper; restart it while the call is still on; compare audio length with wall-clock time at stop. |
+| A5 | **Stale `active.json` or `stop-request.json` can block or stop recordings** when a process ID is reused (`session.py:424`, `336`). In the stop path, the status update runs before the stop request, so a failed update skips the stop (`watcher.py:240-241`). | Verified in code; frequency unknown. | Store the process start time next to the pid. Delete the global stop request (the per-folder stop file is enough). Swap the two lines. |
+| A6 | **Watcher deaths leave no trace.** Its stderr goes to `/dev/null` and there is no SIGTERM handler (`watch_guard.py:952-954`). | Verified. About 37 deaths with no log line. Cause unknown. | Send stderr to a log file; log the exit signal. |
+| A7 | **Call-detection probes that time out are never killed** (`responsible_spawn.py:254-255`). | Verified. 88 timeouts on 28 days. | Kill and reap the child on timeout. |
+| A8 | **No per-session job state.** A folder that fails every time is retried on every watcher start, forever (one was queued 23 times). A failure in between waits for the next restart. With no webhook configured, every finished session is re-queued on every start (`session_finish.py:496-504`). | Verified. | One record per session: stage, attempts, next retry, last error. The library UI needs this too. |
 
-What I checked: Slack is installed and running. The AX probe could not read
-it from this shell because no Accessibility grant (`-25211`), and no huddle
-was running.
+### Package B: capture
 
-Plan:
+| # | Finding | Evidence | Fix |
+|---|---|---|---|
+| B1 | **The microphone is the only clock.** If the mic stops delivering (default input changes: AirPods connect, headset unplugged), nothing is written to any track and nothing is logged (`MeetingAudioCapture.swift:870-874`). There are no device-change listeners. | Verified in code. Trigger not observed since 2026-11-26; needs a 10-minute hardware test. | Listen for device changes and restart the source. Pace by time, not by one source. |
+| B2 | **Stop never kills a helper that does not exit** (`recorder_mac.py:241`). Transcription can start while the helper still holds the files. | Verified in code. | Kill after the timeout. |
+| B3 | **WAV headers are written only on clean exit, and write errors are ignored** (`MeetingAudioCapture.swift:138-147`). A crash or full disk leaves a file that claims no audio or the wrong length. | Verified in code. | Rewrite the header every few seconds; repair on read. |
+| B4 | **Two helpers are still in use.** Recording uses the signed helper; call detection and permission checks use the 2026-11-16 ad-hoc one, because the signed one has no Screen Recording grant. If the marker file `.signed-helper-verified.json` is lost, recording silently goes back to the old binary and the remote track is silent (`macos_capture.py:90-106`). | Verified. | Grant Screen Recording to the signed helper, then delete the legacy helper, the shim and the marker logic. The old report's "delete now" was not safe as written. |
 
-1. Add `meeting-audio-capture slack-dump`, which prints Slack's AX tree.
-2. Grant Accessibility and run it once during a live huddle, to find the
-   participant and speaking nodes.
-3. Implement the reader against what the dump shows, then add a Slack
-   source to `_uses_meet_speaker_bridge`.
+### Package C: transcript correctness and data formats
 
-Until then a huddle is `self_name` vs `Them`.
-`reprocess FOLDER --participants "Name"` names the other side of a 1:1
-huddle. The Slack window title is **not** used. It shows whatever
-conversation you are looking at, not necessarily the huddle's.
+| # | Finding | Evidence | Fix |
+|---|---|---|---|
+| C1 | **The "mark gaps as Unknown" fix (PR #18) has never taken effect.** The extension sends `tiles_visible: false`, but `coerce_event` drops that field before the sample is stored (`speakers.py:392-402`), so the check at `speakers.py:536` never fires. Speech during a presentation layout gets the next speaker's name. | Verified. 0 of 144,479 stored samples carry the field. The unit test sets the field after coercion, which hides the bug. | Keep the field. Fix `_caption_intervals` (`speakers.py:604`) at the same time; it misaligns once blind samples are skipped. |
+| C2 | **Speech with no highlighted tile takes a neighbour's name, at any length** (`speakers.py:1127-1128`). The documented behaviour is the label "Remote". | Verified. 178,896 named remote words against 7 "Remote" words across 50 Meet sessions, while 18% of samples show no remote highlight. | Apply the same length limit to unattributed runs as to named ones. |
+| C3 | **Echo removal deletes real speech and leaves no record.** A mic word is deleted when Meet does not highlight you and a remote word is within 0.5 s (`speakers.py:1085`). Meet highlights you in only 1.5% of samples, so the guard almost never protects you. It runs on headphones too, when there is no echo. The text-match rule also deletes genuine repeats (`speakers.py:992-1018`). Only a count is kept: 2,000 to 9,000 words per call. | Verified in code and reproduced on synthetic input. How much real speech is lost is unknown, because removed words are not stored. | Run it only when echo is measured (`remote_track_correlation`) and your own tile is identified. Write removed words to a side file. |
+| C4 | **A track with little speech is skipped entirely.** The check is the RMS of the whole file (`speakers.py:72`, `1453`). 30 s of speech in a 30-minute track falls under the threshold. No warning. | Verified by arithmetic; likely at low mic gain. | Use the loudest window, not the whole file. Record skipped tracks in `transcript.json`. |
+| C5 | **Raw inputs are not stored, so naming fixes cannot be re-applied.** `speakers.jsonl` holds the coerced sample, not what the extension sent. Whisper's per-word output is not saved. "Verified transcript" means non-empty (`session_finish.py:46-63`), and the code default deletes audio after that. This Mac keeps audio (13 GB so far), which is the only reason old calls can be reprocessed. | Verified. | Save the raw extension payload and per-track words. Naming becomes a function that can be re-run. A transcript-length check already exists on the unmerged branch `pc-uncommitted-session-finish`. |
+| C6 | **No health signal and no versions.** If Meet changes its page, transcripts still look normal. `transcript.json`, `status.json` and `speakers.jsonl` have no schema version; the extension payload has no version, meeting code or tab ID. `speaker_source` has seven values on disk. | Verified. | Add to `alignment`: sample count, share of remote speech with one highlight, share named by each rule. Add `schema_version` to all three files and a version to each sample. |
+
+### Package D: foundations
+
+| # | Finding | Evidence | Fix |
+|---|---|---|---|
+| D1 | **Config has no validation.** A typo in a key is ignored (a misspelt `webhook_url` turns delivery off silently). A wrong type raises an uncaught `ValueError` and the watcher dies at every start (`config.py:273-278`). `whisper_model = "large-v3"` in config makes every watcher recording exit at argument parsing (`cli.py:1144`). The hand-written TOML parser flattens sections and corrupts `\\n` in Windows paths; on Python 3.11+ the same file parses differently. | Verified, reproduced. | One schema with types, ranges and unknown-key warnings. Move to Python 3.12 and `tomllib`. Add keys for the model and the output folder. |
+| D2 | **No CI, and `main` is unprotected.** pytest is not installed in any environment on this Mac. The extension DOM tests are always skipped. No test covers the full chain from extension payload to transcript, nor the watcher's process handling, where the production failures are. Tests can still act on the real `~/.meeting-notes` through `cli.CONTROL_DIR`, which is bound at import (`cli.py:44-45`). | Verified. | GitHub Actions: pytest on macOS and Windows, the DOM tests with jsdom, `swiftc -typecheck`. Protect `main`. Point the control folder at a temp dir in `conftest.py`. |
+| D3 | **The pipeline lives in `cli.py` and has two variants.** `reprocess` is a separate inline path: it never re-delivers, so the webhook receiver and the Drive copy keep the old text after names are fixed (`cli.py:548-680`). Model and language are resolved three different ways. "Delivered" is one boolean for all destinations. Other processes find the watcher by matching the text `meeting_notes.cli`, so splitting the file breaks the installer's idle check. | Verified. | An importable pipeline that raises errors and takes a logger; `reprocess` as a mode of `finish_folder`; delivery state per destination. |
+| D4 | **Delivery and privacy defects.** Manual sessions are copied to the Drive archive while the CLI prints "local only" (`session_finish.py:410`). A redirect on the webhook counts as delivered and forwards the token (`deliver.py:334-345`, mechanism verified, impact likely). The first webhook post never contains the archive path, because delivery runs before archive. | Verified. | Archive only watch sessions or by explicit setting. Refuse redirects, require https. Archive first. |
+| D5 | **The notes step has never run in real use.** All 108 sessions are transcript-only; no `notes.md` exists. It would fail from the watcher: `claude` is at `~/.local/bin`, which is not on the LaunchAgent PATH (`launchd_agent.py:39-42`). `claude -p` is called with the user's full Claude Code environment and no restrictions, on untrusted speech (`summarizer.py:122-129`). Any text it prints is saved as notes and reused forever. The model ID `claude-opus-4-7` is hardcoded twice and has no config key. A watcher session with notes on would overwrite the clipboard (`cli.py:536`). | Verified in code. | A provider interface with an explicit binary path, a restricted call, real failure detection and a configurable model. Needed before the library UI, which shows only notes. |
+| D6 | **Nothing records what is installed.** `installed-from.json` is written by no code and names the wrong commit. The version is always `0.1.0`; there is no `--version`. Deploying is a force-reinstall from whatever is in the working tree. `scripts/install_macos.sh` is not executable in git, so the documented install command fails on a fresh clone. Only `faster-whisper` is declared as a macOS dependency; nothing is pinned. | Verified. | The installer writes the commit and helper hash; `selftest` compares them. Fix the file mode. Declare and pin dependencies. |
 
 ---
 
-## 5. Remaining tech debt and proposed fixes
+## 3. What each planned feature needs
 
-Priority: **P0** fix soon (security or data correctness), **P1** worth
-doing next, **P2** cleanup.
-
-### Security
-
-| # | P | finding | proposed fix |
-|---|---|---|---|
-| S1 | done | Neither `127.0.0.1:8765/speakers` nor `:8766/presence` checks the request `Origin`. The bridge even sends `Access-Control-Allow-Origin: *`. A `text/plain` POST needs no CORS preflight. So any web page open during a call can inject fake speaker samples, and any page at any time can send fake "in call" presence, which can **start a recording**. Chrome's Local Network Access prompt mitigates this partly. | Reject unless `Origin` is `https://meet.google.com` or `chrome-extension://<the installed id>` (`extension_install` already computes the id). Require `Content-Type: application/json`. Better still: bake a random per-install token into the extension copy (like the port) and require it as a header. |
-| S2 | P1 | `~/.meeting-notes/config.toml.bak-20261125-190110` is `0644` and contains the webhook bearer token. | New backups are `0600` (fixed). `chmod 600` the old one. Consider pruning backups older than 30 days. |
-| S3 | P2 | The webhook token sits in plaintext in `config.toml`. | Store it in the macOS Keychain (`security add-generic-password`) and read it at delivery time. Keep the env-var override. |
-
-### Correctness
-
-| # | P | finding | proposed fix |
-|---|---|---|---|
-| C1 | done (partly) | **Fixed:** the extension now keeps reporting with `tiles_visible: false`, reads tiles from Meet's picture-in-picture window, and gaps become `Unknown` with markers in the transcript instead of the last name. **Open:** who spoke during a gap on group calls. Originally: the Meet extension stops sending samples when it can't find participant tiles, e.g. a presentation layout or a UI change. On 11-27, samples ended at 11:45 while the call ran to 11:56, so the last 11 minutes had no names. There was also an 89 s gap at minute 11. | `sample()` returns silently when `inCall` is false. Use the presence signal (leave button) for "in call", keep sending participants, and send an explicit "no tiles visible" flag. `speakers.py` should report coverage (share of remote speech with a Meet highlight) in `alignment`, and the watcher should log a warning when it drops. |
-| C2 | P1 | The extension's self detection fails on current Meet (`self` is empty in every sample). Python now compensates, but the extension should report it. | The local tile's `<video>` is mirrored (`transform: scaleX(-1)`) when the camera is on. The people panel labels you "(You)". Read the self name once from the people panel, or from the account chip (`aria-label` "Google Account: <name>"). |
-| C3 | P1 | Speaking detection relies on obfuscated class names (`.a4cQT`, `.KcIKyf`, `.nMcdL`…) and a "DOM mutation activity per tile" heuristic. A Meet redesign breaks it silently. | Keep the heuristic, but add the health signal from C1, plus a `tests/meet_dom_check.js` fixture captured from a real call each time Meet changes. |
-| C4 | P1 | The Windows recorder has the same pattern as 1.1. `SPK_LAG_CAP` keeps the *latest* 1 s of loopback, so the remote track can run up to 1 s late. | Same fix as the Swift helper: drop loopback surplus beyond the mic count (plus slack). The Python alignment already corrects it after the fact. |
-| C5 | P1 | RUNBOOK said the helper falls back to ScreenCaptureKit after 15 s of digital silence. The code deliberately doesn't ("A quiet start is normal"). | Doc fixed where touched. Do a docs-vs-code pass (see M7). |
-| C6 | P2 | Old sessions recorded before the helper fix still have a skewed `audio.wav` mix. Only the plain path (no tracks) uses it. | Nothing to do for tracked sessions. Plain/mix-only sessions can't be fixed after the fact. |
-
-### Maintainability
-
-| # | P | finding | proposed fix |
-|---|---|---|---|
-| M1 | P1 | **No CI.** The repo has no `.github/workflows`, and large unreviewed bot diffs (GrokBot: 11 commits on Nov 23-25, the voice-naming system included) went straight to `main`. One commit is literally "Commit the watcher/launchd changes deployed on Nov 18 that were never committed". | Add a GitHub Actions job: `pytest -q` on macOS and Windows, `pyflakes`, `swiftc -typecheck`. Protect `main` and require PR review. |
-| M2 | P1 | `cli.py` is 1.5 k lines (argument parsing, recording loop, stop signals, extension status…). `watcher.py` (1,124) + `watch_guard.py` (1,091) + `autostart.py` (551) + `launchd_agent.py` (312) is ~3 k lines of process supervision, with 31 `except Exception` in `watcher.py` alone. | Split `cli.py` into `commands/`. In the watcher, narrow the excepts or log them at `exception()` level. Silently swallowed errors are why failures like C1 go unnoticed. |
-| M3 | P1 | Two capture helpers (legacy ad-hoc + signed), a `DYLD_INSERT_LIBRARIES` tap-fix shim, verification markers, and a "fallback probe" helper. | Once `selftest --verify-signed` has passed (it has on this Mac), delete the legacy helper, the shim (`native/macos/shim/tapfix.m`, `_TapfixEnv`) and the fallback-probe code. That's one helper and one code path. |
-| M4 | P2 | Dead code: `meeting_notes/summarizer_local.py`. Nothing imports it, and it needs `ollama`, which isn't a dependency. | Delete it, or wire it up properly as an optional backend. |
-| M5 | P2 | Company-specific defaults are hardcoded in code (`whisper_vocabulary` "Greek, Bebop, Coinbase…" in both `config.py` and `transcriber.py`). | Neutral code default, one definition; keep the glossary in `config.toml`. |
-| M6 | P2 | The default Claude model `claude-opus-4-7` is hardcoded twice (`cli.py`, `summarizer.py`) and is outdated. | One constant, configurable in `config.toml`. |
-| M7 | P2 | README is 47 KB, mixes Windows and macOS, and reads like release notes. It contradicted itself (e.g. "leave `diarize` off" while the default was `true`). | Restructure: Quick start / macOS / Windows / Reference (config table) / Troubleshooting. Move history into a CHANGELOG. |
-| M8 | P2 | The venv uses `/usr/bin/python3` 3.9.6 (EOL). That forces the custom TOML parser (`_parse_simple_toml`) and pins old `pycaw`. | Install with Python 3.12 (python.org or `uv`), then use `tomllib`. |
-| M9 | P2 | State-file sprawl in `~/.meeting-notes`: `heartbeat.json`, `watcher.json`, `watcher.pid`, `watcher.lock`, `stop-request.json`, `autostart.json`, `installed-from.json`, `transcribe.lock`, signed-helper markers. | Consolidate into one `state.json` plus the lock. |
-| M10 | P2 | Session folders hold manual relabel leftovers (`transcript.relabeled*.txt`, `*.bak`) and old `status.json` fields (`speaker_map`, `needs_relabel`). | Harmless. After step 4 of "To deploy", delete the relabel files. |
-| M11 | P2 | `docs/PRD-*` and `docs/plans/2026-07-01-*` describe the July design. | Archive them under `docs/archive/`. |
+| Feature | Current state | Needs first |
+|---|---|---|
+| Library UI (1a built in July, 1b not started) | `app.py` cannot start: PySide6 is not installed. It lists only `notes.md`, which no session has. Titles come from the folder slug; `status.json` is ignored. | A8, C6, D3, D5. Decide that `status.json` is the session record (the plan's `meta.json` is outdated). |
+| Auto-detect improvements | Tier B (spontaneous Meet and Slack) is built and differs from the July PRD: it records without a prompt. | Package A. Also: presence keeps one slot for all Meet tabs (`meet_presence.py:119`); back-to-back calls bleed 25 s into each other and each call loses its first 12 s (`meet_detect.py:546-561`). |
+| Slack huddle names | Not started. Huddles are `self_name` vs `Them`. The options in the old report (§4: macOS Accessibility recommended) still stand. | B1, B4 (the Accessibility grant belongs on the one signed helper), C5, C6. The timeline format is Meet-specific today; it needs a source-neutral record. |
+| Google account integration | Not started. The earlier calendar code was removed. | D1 (settings and a secret store), Python 3.12, D6. The installer picks the first Google Drive account alphabetically (`install_macos.sh:179-182`). |
+| New call sources (Zoom, Teams) | A registry exists, but Meet and Slack are special-cased in the watcher, config and status. | Package A. A desktop-app detector is about a day of work after that. |
 
 ---
 
-## 6. How to verify
+## 4. Fix soon, not blocking
+
+| # | Finding | Evidence |
+|---|---|---|
+| E1 | **Local listeners accept any Chrome extension and any local process.** The old report marked this done; it is partly done. The Origin check accepts every `chrome-extension://` origin and requests with no Origin; Content-Type is not checked (`local_http.py:14-20`). Such a caller can start a recording or inject speaker samples. Fix: a per-install token baked into the extension copy, as the port already is. | Verified |
+| E2 | **Extension self-detection is dead on current Meet.** `self` is set in 3.7% of samples. Python compensates by matching `self_name` and `self_aliases` exactly; if the Meet name is not in that list, the user is treated as a remote participant and C3 deletes their speech. | Verified |
+| E3 | **Names with `.`, `!`, `?` or more than five words are rejected** ("Dr. X", "X Jr.") (`speakers.py:155-158`). | Verified |
+| E4 | **The tap is restarted at most three times per call, and only when its device dies.** A tap that goes silent is not noticed on macOS; Windows has a watchdog for this. One December session (2026-12-07) came out mic-only. | Verified in code |
+| E5 | **Windows: the remote track can run up to 1 s late** (`recorder_windows.py:71`, `439-441`), and `audio_start_epoch` is never written. Windows has no watchdog, so a dead watcher stays dead. | Verified in code |
+| E6 | **The installer breaks the helper's signature seal** by writing a file into the app bundle after signing (`install_macos.sh:142-143`). `codesign --verify --strict` fails on the installed helper. Permissions work today. | Verified |
+| E7 | **Old config backups are world-readable and hold the webhook token**: `config.toml.bak`, `config.toml.bak-20261125-190110`, `backups/config.toml.pre-install-20261125`. Seven backups exist; none is pruned. The token is plaintext in `config.toml`. | Verified |
+| E8 | **Network calls run on the watcher's main loop** (`watcher.py:396`). A hanging webhook stalls detection for minutes. Not observed. | Likely |
+| E9 | **Docs do not match the code.** RUNBOOK still describes a 15 s silence fallback to ScreenCaptureKit that does not exist (the old report said this was fixed). README: ffmpeg "required", a macOS hotkey that needs an uninstalled package, a `.venv` install flow, "Autostart: Windows only". `.env.example` asks for an API key nothing reads. | Verified |
+| E10 | **Production code has `except TypeError` fallbacks written for test doubles** (`cli.py:209-212`, `session_finish.py:371-374`). A real `TypeError` in the recorder silently drops the separate tracks. | Verified |
+| E11 | **`meeting-notes extension` with no subcommand crashes** after copying the files (`cli.py:1347`, `1031`). | Verified |
+| E12 | **The ScreenCaptureKit path probably records nothing** (single-buffer list for non-interleaved stereo, `MeetingAudioCapture.swift:401-417`). It is denied on this Mac. Test it or delete it. | Likely |
+
+## 5. Cleanup
+
+* **Dead code:** `summarizer_local.py`; `native/macos/shim/tapfix.m` and
+  `_TapfixEnv`; `list_audio_devices`; `sum_aligned`; `watcher.pid`;
+  `SessionSpec.meet_participants` (set, never passed on).
+* **Duplicates:** folder-name parsing (three copies), audio deletion (two),
+  default model and language constants (four places).
+* **Public repo:** company vocabulary is hardcoded in `config.py:61-65` and
+  `transcriber.py:52`; a real-looking participant name is in
+  `tests/meet_dom_check.js:224-229`. No secrets.
+* **Logging:** 146 `print` calls in `cli.py`; three processes share one
+  rotating log file; `launchd.err.log` is not rotated.
+* **Leftovers on disk:** `~/.meeting-notes/voices`, `models`, `scratch`, the
+  legacy helper app, and `sherpa_onnx` in the venv.
+* **Audio retention:** 13 GB in 33 days with `keep_audio = true` and no
+  pruning. Needs a retention setting once C5 is done.
+* **Branches:** about 20 merged branches remain. One is unmerged and worth
+  keeping: `pc-uncommitted-session-finish` (transcript-length check, see C5).
+* **Old plans:** `docs/PRD-*` and `docs/plans/2026-07-01-*` describe the
+  July design; auto-detect was built differently.
+
+---
+
+## 6. Status of the previous report's items
+
+| Old item | Old status | Now |
+|---|---|---|
+| §1.1 track sync | fixed | Confirmed in code and data. |
+| §1.2 Meet timeline stamping | fixed | Confirmed. |
+| §1.3 own tile treated as remote | fixed | Works only when the Meet name is in `self_aliases` (E2). |
+| §1.5 echo removal | fixed | Removes echo, and also real speech (C3). |
+| "Whisper medium on MPS" | stated | Correct. |
+| S1 local listeners | done | Partly (E1). Web pages are blocked; extensions and local processes are not. No Content-Type check. |
+| S2 backup permissions | P1 | Open (E7). |
+| S3 token in plaintext | P2 | Open (E7). |
+| C1 gaps become Unknown | done (partly) | Not working in practice (C1). |
+| C2 extension self-detection | P1 | Open (E2). |
+| C3 obfuscated selectors | P1 | Open; no health signal exists (C6). |
+| C4 Windows track lag | P1 | Open (E5). |
+| C5 fallback docs | doc fixed | Not fixed; RUNBOOK and `selftest` still say it (E9). |
+| M1 no CI | P1 | Open (D2). |
+| M2 `cli.py` and supervision size | P1 | Open (D3, Package A). 31 broad excepts in `watcher.py` confirmed; the ones that lose recordings do log but never retry. |
+| M3 delete legacy helper | P1 | Not safe yet: the legacy helper is still used for call detection (B4). |
+| M4 `summarizer_local.py` | P2 | Open (section 5). |
+| M5 company defaults in code | P2 | Open (section 5). |
+| M6 model ID hardcoded | P2 | Open, and part of a larger problem (D5). |
+| M7 README | P2 | Open (E9). |
+| M8 Python 3.9 | P2 | Open, raised: it forces the unsafe config parser (D1). |
+| M9 state files | P2 | Confirmed. Do not merge them into one file; remove the redundant ones and fix staleness (A5). |
+| M10, M11 | P2 | Open (section 5). |
+
+---
+
+## 7. Not verified
+
+* How much real speech C3 removes. Measuring it needs a kept-audio session
+  re-run with removals logged.
+* Whether the mic really stops on a device change on this macOS version
+  (B1). Needs a test with AirPods and a USB headset.
+* The cause of the roughly 37 silent watcher deaths (A6).
+* Whether restarting the LaunchAgent kills an in-flight recording. In the
+  log, 12 of 24 supervisor starts are followed by a watcher death.
+* How the Claude CLI behaves on errors, limits or very long transcripts
+  (D5).
+* Anything on Windows beyond reading the code.
+* Whether the 17 sessions shorter than five minutes were false detections.
+
+## 8. How to re-check
 
 ```bash
-python -m pytest -q                                          # 296 pass, 4 skipped
-~/.meeting-notes/venv/bin/meeting-notes selftest --capture   # after install: [PASS] track sync
-~/.meeting-notes/venv/bin/meeting-notes selftest --e2e       # names from a Meet timeline
+python -m pytest -q        # 304 pass, 6 skipped (needs pytest; not in the app venv)
+grep -c 'hang-kill: pid' ~/.meeting-notes/watch.log        # A1: 93 on 2026-12-18
+grep -c 'hang-kill failed' ~/.meeting-notes/watch.log      # A2
+grep -c 'exited 124' ~/.meeting-notes/watch.log            # A7: 88
+grep -l tiles_visible ~/meeting-notes/*/speakers.jsonl     # C1: no output today
+codesign --verify --strict ~/.meeting-notes/bin/MeetingAudioCapture-signed.app   # E6
 ```
-
-In any new `transcript.json`, `alignment` should show
-`remote_track_lag_seconds` ≈ 0 once the rebuilt helper is installed, a
-small `meet_timeline_lag_seconds` (Meet's own highlight delay), and
-`bleed_words_removed`.

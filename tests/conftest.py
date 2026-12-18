@@ -40,6 +40,13 @@ def _never_touch_the_live_launchagent(monkeypatch, tmp_path_factory):
 
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
+    # cli binds these two paths when it is imported, before HOME is patched.
+    # Without this a test that forgets to patch them would stop the real
+    # watcher or write a stop file into a live recording.
+    import meeting_notes.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "CONTROL_DIR", str(home / ".meeting-notes"))
+    monkeypatch.setattr(cli_module, "OUTPUT_DIR", str(home / "meeting-notes"))
     real_run = subprocess.run
     real_popen = subprocess.Popen
 
@@ -64,3 +71,14 @@ def _never_touch_the_live_launchagent(monkeypatch, tmp_path_factory):
 
     monkeypatch.setattr(subprocess, "run", guarded_run)
     monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+
+
+@pytest.fixture(autouse=True)
+def _no_wait_before_hang_kill(monkeypatch):
+    """ensure waits up to a minute for a new heartbeat before a hang-kill.
+
+    Tests that want that wait pass ``heartbeat_recovers`` themselves.
+    """
+    import meeting_notes.watch_guard as guard
+
+    monkeypatch.setattr(guard, "HEARTBEAT_RECHECK_SECONDS", 0)

@@ -74,6 +74,26 @@ _FINISHED_BAD = {"failed", "exited", "timeout"}
 
 # Background transcription runs at low priority so a live recording is not hurt.
 BACKGROUND_NICE = 10
+# A recording that fails to start, or ends while the call is still on, is
+# started again this many times per call.
+MAX_CALL_RESTARTS = 3
+RESTART_DELAY_SECONDS = 5.0
+# A watcher recording with no call is stopped after the join and leave holds
+# plus this margin.
+ORPHAN_EXTRA_SECONDS = 60.0
+# A folder whose background transcription keeps failing is retried with a
+# growing pause, then left alone until someone runs `meeting-notes process`.
+MAX_FINISH_ATTEMPTS = 5
+FINISH_RETRY_BASE_SECONDS = 300.0
+
+
+def _stop_was_requested(folder):
+    from meeting_notes.session import session_stop_path
+
+    try:
+        return os.path.isfile(session_stop_path(folder))
+    except Exception:
+        return False
 TICK_ERROR_PAUSE_SECONDS = 2.0
 
 
@@ -237,13 +257,18 @@ class SubprocessLauncher:
         )
 
     def request_stop(self, session):
-        update_status(session.folder, {"left_at": iso_now()})
+        # The stop file first. A failed status write must never leave the
+        # recorder running after the call has ended.
         request_stop(
             self.control_dir,
             session.folder,
             session.pid,
             break_ok=session.break_ok,
         )
+        try:
+            update_status(session.folder, {"left_at": iso_now()})
+        except Exception:
+            pass
 
     def state(self, session):
         status = read_status(session.folder) or {}
@@ -260,6 +285,15 @@ class SubprocessLauncher:
             if code == 0 and file_state:
                 return file_state
             return "failed" if code != 0 else (file_state or "done")
+        if file_state in ("recording", "transcribing") and session.pid:
+            if not pid_alive(session.pid):
+                # Read again: the process may have finished between the two
+                # checks above.
+                latest = (read_status(session.folder) or {}).get("state")
+                if latest in ("recording", "transcribing"):
+                    return "exited"
+                return latest or "exited"
+            return file_state
         if file_state:
             return file_state
         if session.pid and pid_alive(session.pid):
@@ -335,6 +369,16 @@ class MeetWatcher:
         self._resume_started = set()
         self._started = False
         self.tick_errors = 0
+        # Restarts of a recording that failed or died while the call is on.
+        self._call_restarts = 0
+        self._restart_at = None
+        # When a watcher recording was first seen running with no call.
+        self._orphan_since = None
+        # Set by SIGTERM: leave a running recording alone on the way out. The
+        # next watcher adopts it.
+        self.detach_on_stop = False
+        self._resume_retry_at = {}
+        self._outbox_busy = threading.Event()
 
     def start(self):
         """One-time startup. Never blocks on transcription."""
@@ -345,7 +389,7 @@ class MeetWatcher:
             self._resume_unfinished()
         except Exception:
             self.log.error("Could not queue unfinished sessions: %s", traceback.format_exc())
-        self._retry_outbox()
+        self._retry_outbox_background()
         self._last_outbox = self.monotonic()
 
     def run(self, stop_event=None, max_ticks=None):
@@ -393,7 +437,9 @@ class MeetWatcher:
             self._last_outbox is not None
             and now - self._last_outbox >= self.config.outbox_retry_seconds
         ):
-            self._retry_outbox()
+            # Network calls stay off this thread: a webhook that hangs must
+            # not stop call detection or the heartbeat.
+            self._retry_outbox_background()
             self._last_outbox = now
         # arming: after the first coincident sample, either signal may finish
         # the join hold (the Meet tab does not have to stay focused).
@@ -408,6 +454,8 @@ class MeetWatcher:
             elif event == "leave":
                 self._on_leave()
         self._poll_child()
+        self._restart_if_due(now)
+        self._stop_orphan_if_due(now)
         self._poll_finishing()
         self._poll_resume()
         if self.session is not None:
@@ -474,6 +522,14 @@ class MeetWatcher:
 
     def shutdown(self):
         """Stop a recording we started and deliver it before the process exits."""
+        if self.detach_on_stop:
+            if self.session is not None and not self.delivered:
+                self.log.info(
+                    "Leaving the recording %s running; the next watcher takes it over.",
+                    self.session.folder,
+                )
+            self.session = None
+            return
         if self.session is not None and not self.delivered:
             self._on_leave()
             self._poll_finishing()
@@ -491,12 +547,17 @@ class MeetWatcher:
         self._last_seen_key = key
 
     def _on_join(self):
+        self._call_restarts = 0
+        self._restart_at = None
         active = None
         try:
             active = self.lock_store.current()
         except Exception as exc:
             self.log.error("Could not read the session lock: %s", exc)
         if active is not None:
+            if active.get("mode") == "watch" and active.get("folder"):
+                self._adopt(active)
+                return
             self.suppressed = True
             self.session = None
             pending = getattr(self.debouncer.active, "source", "") or "call"
@@ -509,9 +570,33 @@ class MeetWatcher:
                 active.get("folder"),
             )
             return
+        self._start_recording()
+
+    def _adopt(self, active):
+        """Take over a recording an earlier watcher started.
+
+        The recorder is its own process and outlives the watcher. Without
+        this, a watcher that restarted mid-call ignored the recording, nobody
+        told it to stop when the call ended, and it kept recording the room.
+        """
+        self.session = RunningSession(folder=active.get("folder"), pid=active.get("pid"))
+        self.suppressed = False
+        self.delivered = False
+        self._stop_requested_for = None
+        self._orphan_since = None
+        self.activity = "recording"
+        self.log.warning(
+            "Took over the recording already running for this call: %s (pid %s).",
+            active.get("folder"),
+            active.get("pid"),
+        )
+        self._beat()
+
+    def _start_recording(self):
+        """Start a recorder for the call the debouncer holds. True on success."""
         sighting = self.debouncer.active
         if sighting is None:
-            return
+            return False
         when = self.wall_datetime()
         name = session_name(sighting, when=when)
         folder = allocate_meeting_dir(
@@ -538,7 +623,8 @@ class MeetWatcher:
             self.suppressed = True
             self.session = None
             self.log.error("Failed to start session: %s", exc)
-            return
+            self._schedule_restart("the recorder could not be started")
+            return False
         self.delivered = False
         self.suppressed = False
         self._stop_requested_for = None
@@ -550,6 +636,86 @@ class MeetWatcher:
             spec.source or "unspecified",
         )
         self._beat()
+        return True
+
+    def _schedule_restart(self, why):
+        """Try again shortly while the same call is still on (three times)."""
+        if self._call_restarts >= MAX_CALL_RESTARTS:
+            self.log.error(
+                "Not restarting the recording again for this call (%s; %s restarts used).",
+                why,
+                self._call_restarts,
+            )
+            self._restart_at = None
+            return
+        self._call_restarts += 1
+        self._restart_at = self.monotonic() + RESTART_DELAY_SECONDS
+        self.log.warning(
+            "Recording will be restarted in %.0fs (%s; restart %s of %s).",
+            RESTART_DELAY_SECONDS,
+            why,
+            self._call_restarts,
+            MAX_CALL_RESTARTS,
+        )
+
+    def _restart_if_due(self, now):
+        if self._restart_at is None or now < self._restart_at:
+            return
+        self._restart_at = None
+        if self.debouncer.phase not in ("active", "dropping"):
+            return
+        if self.session is not None and not self.delivered:
+            return
+        try:
+            if self.lock_store.current() is not None:
+                return
+        except Exception:
+            pass
+        self._start_recording()
+
+    def _stop_orphan_if_due(self, now):
+        """Stop a watcher recording that is running with no call in sight.
+
+        Happens when the watcher was restarted and the call ended before the
+        new one could take the recording over.
+        """
+        if self.session is not None or self.debouncer.phase != "idle":
+            self._orphan_since = None
+            return
+        active = self._active_watch_recording()
+        if active is None or not active.get("folder"):
+            self._orphan_since = None
+            return
+        if self._orphan_since is None:
+            self._orphan_since = now
+            return
+        limit = (
+            float(self.config.join_debounce_seconds)
+            + float(self.config.leave_debounce_seconds)
+            + ORPHAN_EXTRA_SECONDS
+        )
+        if now - self._orphan_since < limit:
+            return
+        self._orphan_since = None
+        session = RunningSession(folder=active.get("folder"), pid=active.get("pid"))
+        self.log.warning(
+            "Stopping %s (pid %s): it is still recording and no call has been "
+            "seen for %.0fs.",
+            session.folder,
+            session.pid,
+            limit,
+        )
+        try:
+            self.launcher.request_stop(session)
+        except Exception as exc:
+            self.log.error("Failed to signal stop for %s: %s", session.folder, exc)
+            return
+        self._finishing.append(
+            {
+                "session": session,
+                "deadline": self.monotonic() + float(self.config.transcribe_timeout_seconds),
+            }
+        )
 
     def _on_leave(self):
         session = self.session
@@ -645,22 +811,49 @@ class MeetWatcher:
         except Exception as exc:
             self.log.error("Could not read session state: %s", exc)
             return
-        if state in _RUNNING or state is None:
+        if state == "recording" or state is None:
             return
-        if state in _FINISHED_OK:
-            self._mirror_device_log(self.session.folder)
-            self.log.info("Recording process finished; delivering %s", self.session.folder)
-            self._deliver(self.session.folder)
+        session = self.session
+        call_on = self.debouncer.phase in ("active", "dropping")
+        stopped_on_purpose = _stop_was_requested(session.folder)
+        if state in ("transcribing", "running"):
+            # The recorder stopped recording by itself. If nobody asked it to,
+            # its capture ended early; start a new recording for the rest of
+            # the call and let this one finish in the background.
+            if stopped_on_purpose or not call_on:
+                return
+            self.log.error(
+                "Recording %s stopped before the call ended.", session.folder
+            )
+            self._finishing.append(
+                {
+                    "session": session,
+                    "deadline": self.monotonic() + float(self.config.transcribe_timeout_seconds),
+                }
+            )
+            self.session = None
             self.delivered = True
             self.activity = "idle"
+            self._schedule_restart("the recording stopped by itself")
+            return
+        if state in _FINISHED_OK:
+            self._mirror_device_log(session.folder)
+            self.log.info("Recording process finished; delivering %s", session.folder)
+            self._deliver_background(session.folder)
+            self.delivered = True
+            self.activity = "idle"
+            if call_on and not stopped_on_purpose:
+                self._schedule_restart("the recording finished before the call ended")
             return
         if state in _FINISHED_BAD:
             self.log.error("Recording process ended (%s) before the call ended.", state)
-            self._finish_if_recorder_died(self.session.folder, state)
-            if _transcript_ready(self.session.folder):
-                self._deliver(self.session.folder)
+            self._finish_if_recorder_died(session.folder, state)
+            if _transcript_ready(session.folder):
+                self._deliver_background(session.folder)
             self.delivered = True
             self.activity = "idle"
+            if call_on and not stopped_on_purpose:
+                self._schedule_restart("the recorder ended (%s)" % state)
 
     def _mirror_device_log(self, folder):
         """Copy new recorder device lines into the watcher log."""
@@ -711,7 +904,21 @@ class MeetWatcher:
             active = None
         if active:
             skip = active.get("folder")
-        for folder in unfinished_folders(self.output_dir, skip_folder=skip):
+        skipped = []
+        folders = unfinished_folders(
+            self.output_dir,
+            skip_folder=skip,
+            deliver_configured=bool(getattr(self.config, "webhook_url", "")),
+            skipped=skipped,
+        )
+        for folder in skipped:
+            self.log.error(
+                "Not retrying %s: it failed %s times. Run `meeting-notes process` "
+                "on that folder to try again.",
+                folder,
+                MAX_FINISH_ATTEMPTS,
+            )
+        for folder in folders:
             self._resume_one(folder)
 
     def _resume_one(self, folder):
@@ -738,7 +945,8 @@ class MeetWatcher:
             if code == 0:
                 self.log.info("Background transcription finished: %s", folder)
             else:
-                self.log.error("Background transcription of %s exited with code %s", folder, code)
+                self._resume_failed(folder, code)
+        self._requeue_due()
         if not self._resume_queue:
             return
         folder = self._resume_queue.pop(0)
@@ -750,6 +958,51 @@ class MeetWatcher:
             return
         self._resume_running = (folder, proc)
         self.log.info("Background transcription started: %s", folder)
+
+    def _resume_failed(self, folder, code):
+        """Count the failure and schedule another try with a growing pause."""
+        attempts = 1
+        try:
+            from meeting_notes.session_finish import finish_attempts
+
+            attempts = finish_attempts(read_status(folder)) + 1
+            update_status(folder, {"finish_attempts": attempts})
+        except Exception as exc:
+            self.log.error("Could not record the failed attempt for %s: %s", folder, exc)
+        if attempts >= MAX_FINISH_ATTEMPTS:
+            self.log.error(
+                "Background transcription of %s exited with code %s; that was "
+                "attempt %s of %s, so it is not retried again. Run "
+                "`meeting-notes process` on that folder to try again.",
+                folder,
+                code,
+                attempts,
+                MAX_FINISH_ATTEMPTS,
+            )
+            return
+        pause = FINISH_RETRY_BASE_SECONDS * attempts
+        self._resume_retry_at[folder] = self.monotonic() + pause
+        self.log.error(
+            "Background transcription of %s exited with code %s (attempt %s of %s); "
+            "trying again in %.0f minutes.",
+            folder,
+            code,
+            attempts,
+            MAX_FINISH_ATTEMPTS,
+            pause / 60.0,
+        )
+
+    def _requeue_due(self):
+        if not self._resume_retry_at:
+            return
+        now = self.monotonic()
+        for folder, due in list(self._resume_retry_at.items()):
+            if now < due:
+                continue
+            del self._resume_retry_at[folder]
+            self._resume_started.discard(folder)
+            if not _transcript_ready(folder) and _folder_has_audio(folder):
+                self._resume_one(folder)
 
     def _deliver(self, folder):
         from meeting_notes.session import read_status
@@ -775,6 +1028,23 @@ class MeetWatcher:
             return True
         self.log.error("Delivery did not succeed for %s.", folder)
         return False
+
+    def _retry_outbox_background(self):
+        if self._outbox_busy.is_set():
+            return
+        self._outbox_busy.set()
+
+        def _run():
+            try:
+                self._retry_outbox()
+            finally:
+                self._outbox_busy.clear()
+
+        try:
+            self._background(_run)
+        except Exception:
+            self._outbox_busy.clear()
+            self.log.error("Could not start the outbox retry: %s", traceback.format_exc())
 
     def _retry_outbox(self):
         try:
@@ -902,6 +1172,13 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
         )
     logger, _path = configure_watch_logging(control_dir)
     lock = acquire_instance_lock(control_dir)
+    for _ in range(10):
+        # `watch --ensure` and the watchdog test the lock by taking it for a
+        # moment. Losing to that probe is not "another watcher is running".
+        if lock is not None:
+            break
+        time.sleep(0.2)
+        lock = acquire_instance_lock(control_dir)
     if lock is None:
         owner = read_instance(control_dir) or {}
         logger.warning(
@@ -955,6 +1232,13 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
             version,
             reason,
         )
+        try:
+            from meeting_notes.config import config_warnings
+
+            for line in config_warnings(config):
+                logger.warning("Config: %s", line)
+        except Exception:
+            pass
         from meeting_notes.meet_presence import PresenceBook, PresenceServer, presence_port
         from meeting_notes.permissions_report import (
             permission_warning,
@@ -993,6 +1277,19 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
             stop_event.set()
             logger.info("Stop requested; finishing the current session if one is recording.")
 
+        termination = {"signal": None, "watcher": None}
+
+        def _handle_sigterm(_sig, _frame):
+            # launchd, logout, or `kill`. Unlike Ctrl+C this is not the user
+            # asking to end the meeting: exit, and leave a running recording
+            # to the watcher that starts next.
+            termination["signal"] = "SIGTERM"
+            current = termination["watcher"]
+            if current is not None:
+                current.detach_on_stop = True
+            stop_event.set()
+            logger.warning("SIGTERM received; exiting and leaving any recording running.")
+
         previous_signal = None
         try:
             import signal
@@ -1001,6 +1298,8 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
             signal.signal(signal.SIGINT, _handle_sigint)
             if hasattr(signal, "SIGBREAK"):
                 signal.signal(signal.SIGBREAK, _handle_sigint)
+            if sys.platform != "win32":
+                signal.signal(signal.SIGTERM, _handle_sigterm)
         except Exception:
             previous_signal = None
 
@@ -1032,6 +1331,7 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
             log=logger,
             heartbeat=heartbeat,
         )
+        termination["watcher"] = watcher
         logger.info(
             "Watching for %s (join %.0fs, leave %.0fs). Ctrl+C to stop.",
             _watched_sources(config),
@@ -1041,6 +1341,8 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
         stop_reason = "stop requested"
         try:
             run_forever(watcher, stop_event, logger)
+            if termination["signal"]:
+                stop_reason = termination["signal"]
         finally:
             try:
                 import signal

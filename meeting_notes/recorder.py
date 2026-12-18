@@ -40,4 +40,21 @@ def stop_recording(handle):
     return _backend().stop_recording(handle)
 
 
-__all__ = ["record_audio", "stop_recording"]
+def recorder_ended(handle):
+    """True when the recorder behind `handle` has stopped by itself.
+
+    macOS: the capture helper (or ffmpeg) process has exited. Windows: a
+    capture thread reported an error. Unknown handles answer False.
+    """
+    poll = getattr(handle, "poll", None)
+    if callable(poll):
+        try:
+            return poll() is not None
+        except Exception:
+            return False
+    if getattr(handle, "stop_event", None) is not None:
+        return getattr(handle, "error", None) is not None
+    return False
+
+
+__all__ = ["record_audio", "stop_recording", "recorder_ended"]

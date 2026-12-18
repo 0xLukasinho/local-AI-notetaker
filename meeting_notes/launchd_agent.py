@@ -257,7 +257,6 @@ def start_watchdog(control_dir, ensure, log, interval=WATCHDOG_INTERVAL_SECONDS,
     Returns a function that stops the watchdog thread.
     """
     import threading
-    import time
 
     needs = needs_start or (lambda: watcher_needs_start(control_dir))
     stop = threading.Event()
@@ -296,6 +295,17 @@ def supervise(control_dir, ensure=None, wait_for_session=None, log=None, max_eve
 
         def ensure(_reason):
             return ensure_until_running(control_dir)
+
+    import threading
+
+    # The watchdog thread and the wake/unlock loop both call ensure. Run one
+    # at a time so two of them cannot each start a watcher.
+    ensure_lock = threading.Lock()
+    unguarded = ensure
+
+    def ensure(reason):
+        with ensure_lock:
+            return unguarded(reason)
 
     log.info("launchd supervisor started: login")
     _log_ensure(log, "login", ensure("launchd login"))

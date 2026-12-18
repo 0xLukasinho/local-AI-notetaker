@@ -13,7 +13,7 @@
 // elevated audio level are the signals that still mean one person.
 var PRESENCE_PORT = 8766;
 var BRIDGE_PORT = 8765;
-var SCRIPT_VERSION = "1.6.0";
+var SCRIPT_VERSION = "1.6.1";
 var AUDIO_LEVEL_FLOOR = 8;
 var BLOCKED_NAMES = [
   "mute",
@@ -60,15 +60,25 @@ function plausibleName(text) {
   if (!text || text.length < 2 || text.length > 80) {
     return false;
   }
-  if (/[.!?]/.test(text)) {
+  if (/[!?]/.test(text)) {
     return false;
   }
   if (!/\p{L}/u.test(text)) {
     return false;
   }
   const words = text.split(" ");
-  if (words.length > 5) {
+  if (words.length > 6) {
     return false;
+  }
+  // A full stop is fine after an initial or a title ("Dr.", "J.R.", "Jr.")
+  // and marks a sentence after a longer word ("...your full video.").
+  for (const word of words) {
+    if (word.indexOf(".") !== -1) {
+      const parts = word.replace(/\.+$/, "").split(".");
+      if (parts[parts.length - 1].length > 3) {
+        return false;
+      }
+    }
   }
   const lower = text.toLowerCase();
   if (DENY_NAMES[lower]) {
@@ -1003,6 +1013,9 @@ function sample() {
   if (snapshot.captions && snapshot.captions.length) {
     payload.captions = snapshot.captions;
   }
+  // Which version of this script produced the sample, so a transcript can
+  // say so and a stale copy of the extension is noticed.
+  payload.v = SCRIPT_VERSION;
   const key = JSON.stringify(payload);
   const now = Date.now();
   if (key === lastKey && now - lastSent < 1000) {

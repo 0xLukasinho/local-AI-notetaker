@@ -82,7 +82,6 @@ def wav_stats(path):
 
     with wave.open(path, "rb") as handle:
         rate = handle.getframerate()
-        channels = handle.getnchannels()
         frames = handle.getnframes()
         data = handle.readframes(frames)
     samples = array.array("h")
@@ -109,8 +108,6 @@ def build_clip(directory, script=SCRIPT, gap=0.6):
             if raw and not raw.startswith("#") and "|" in raw:
                 voice, text = raw.split("|", 1)
                 lines.append((voice.strip(), text.strip()))
-    import array
-
     pieces = []
     turns = []
     cursor = 0.0
@@ -334,10 +331,10 @@ def check_helper(report):
     if is_signed_helper(helper):
         report.add(PASS, "capture helper", f"signed helper (stable identity), verified {signed_helper_status().get('verified_at')}")
         if not signed_helper_status().get("screen_recording"):
-            # The recorder uses the Core Audio process tap. Only when the tap
-            # delivers digital silence does it try ScreenCaptureKit, which
-            # needs Screen & System Audio Recording for this helper (TCC -3801
-            # otherwise) and then keeps the tap.
+            # The recorder uses the Core Audio process tap. ScreenCaptureKit
+            # is tried only when the tap cannot be created or dies and cannot
+            # be restarted. It needs Screen & System Audio Recording for this
+            # helper (TCC -3801 otherwise).
             report.add(
                 WARN,
                 "ScreenCaptureKit fallback",

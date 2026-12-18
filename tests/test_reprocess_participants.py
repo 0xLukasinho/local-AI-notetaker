@@ -14,7 +14,7 @@ def test_reprocess_participants_reach_status_before_transcription(tmp_path, monk
 
     seen = {}
 
-    def fake_transcript(meeting_dir, config, whisper_model, language):
+    def fake_transcript(meeting_dir, config, whisper_model, language, **_options):
         with open(f"{meeting_dir}/status.json", encoding="utf-8") as handle:
             seen["status"] = json.load(handle)
         return "text"

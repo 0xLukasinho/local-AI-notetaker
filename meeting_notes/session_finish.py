@@ -129,8 +129,14 @@ def _fail(log, message):
         error("%s", message)
 
 
-def write_transcript(folder, config, whisper_model, language, transcribe_plain=None, transcribe_paths=None):
-    """Write transcript.txt. Returns the text. Does not delete audio."""
+def write_transcript(
+    folder, config, whisper_model, language, transcribe_plain=None, transcribe_paths=None, reuse_words=False
+):
+    """Write transcript.txt. Returns the text. Does not delete audio.
+
+    ``reuse_words`` names the session again from the words Whisper produced
+    last time (words.json), when the audio files are unchanged.
+    """
     from meeting_notes.atomic_io import atomic_write_json, atomic_write_text
     from meeting_notes.speakers import TRANSCRIPT_JSON, produce_transcript
     from meeting_notes.transcriber import (
@@ -165,7 +171,7 @@ def write_transcript(folder, config, whisper_model, language, transcribe_plain=N
 
     serial = bool(getattr(config, "serial_transcription", False))
     with _transcription_slot(serial):
-        text, document = _produce(folder, config, plain, many, produce_transcript)
+        text, document = _produce(folder, config, plain, many, produce_transcript, reuse_words)
     return _write_outputs(folder, text, document, TRANSCRIPT_JSON, atomic_write_text, atomic_write_json)
 
 
@@ -231,24 +237,30 @@ def _transcription_slot(enabled):
     return slot()
 
 
-def _produce(folder, config, plain, many, produce_transcript):
+def _produce(folder, config, plain, many, produce_transcript, reuse_words=False):
     from meeting_notes.config import config_list
 
-    return produce_transcript(
-        folder,
+    arguments = dict(
         self_name=getattr(config, "self_name", "You"),
         enabled=bool(getattr(config, "speaker_labels", True)),
         transcribe_plain=plain,
         transcribe_paths=many,
         self_aliases=config_list(getattr(config, "self_aliases", "")),
     )
+    if reuse_words:
+        arguments["reuse_words"] = True
+    return produce_transcript(folder, **arguments)
 
 
 def _write_outputs(folder, text, document, TRANSCRIPT_JSON, atomic_write_text, atomic_write_json):
+    # The structured file first. A crash between the two writes then leaves
+    # no transcript.txt, so the folder is simply finished again. The other
+    # order left a new text beside an old transcript.json.
+    if document is not None:
+        atomic_write_json(os.path.join(folder, TRANSCRIPT_JSON), document)
     atomic_write_text(transcript_path(folder), text if text is not None else "")
     update_status(folder, {"transcript_empty": not bool((text or "").strip())})
     if document is not None:
-        atomic_write_json(os.path.join(folder, TRANSCRIPT_JSON), document)
         update_status(
             folder,
             {
@@ -387,6 +399,11 @@ def finish_folder(
                 handle.write(notes)
             _say(log, f"\nNotes saved: {notes_path}")
 
+    # Archive first, so the webhook body can say where the complete file is.
+    # Only sessions that are delivered are archived: a manual recording is
+    # local, and used to be copied to the (often cloud-synced) archive folder
+    # while the command line said "local only".
+    archived = _archive(folder, config, log) if deliver else False
     delivered = bool((read_status(folder) or {}).get("delivered"))
     if deliver and not delivered:
         sender = deliver_fn
@@ -407,7 +424,6 @@ def finish_folder(
                 {"delivered": True, "delivered_at": iso_now(), "delivery_error": None},
             )
 
-    archived = _archive(folder, config, log)
     removed = _retire_audio(folder, config, keep_audio, deliver, delivered, archived, log)
 
     update_status(
@@ -469,12 +485,29 @@ def _retire_audio(folder, config, keep_audio, deliver, delivered, archived, log)
     return removed
 
 
-def unfinished_folders(output_dir, skip_folder=None):
+MAX_FINISH_ATTEMPTS = 5
+
+
+def finish_attempts(status):
+    try:
+        return int((status or {}).get("finish_attempts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def unfinished_folders(output_dir, skip_folder=None, deliver_configured=True, skipped=None):
     """Session folders that still need transcription or watcher delivery.
 
     A folder with audio and no transcript is unfinished. A watcher folder
-    whose transcript was written but never delivered is unfinished too.
+    whose transcript was written but never delivered is unfinished too, but
+    only while a webhook is configured: with none there is nothing to send,
+    and every old session used to be queued again on every watcher start.
     ``skip_folder`` is the recording that is still open.
+
+    A folder that already failed ``MAX_FINISH_ATTEMPTS`` times is left out
+    and appended to ``skipped`` (when given), so one broken recording is not
+    run through Whisper on every start forever. `meeting-notes process
+    FOLDER` still works on it.
     """
     if not output_dir or not os.path.isdir(output_dir):
         return []
@@ -493,13 +526,25 @@ def unfinished_folders(output_dir, skip_folder=None):
             if pid_alive(status.get("pid")):
                 continue
         ready = transcript_ready(folder)
+        needs_work = False
         if not ready and folder_has_audio(folder):
             # A recording that transcribed to nothing (silence) is finished;
             # re-running Whisper on every watcher start changes nothing.
             if status.get("state") == STATE_DONE and status.get("transcript_empty"):
                 continue
-            found.append(folder)
+            needs_work = True
+        elif (
+            ready
+            and deliver_configured
+            and status.get("mode") == "watch"
+            and not status.get("delivered")
+        ):
+            needs_work = True
+        if not needs_work:
             continue
-        if ready and status.get("mode") == "watch" and not status.get("delivered"):
-            found.append(folder)
+        if finish_attempts(status) >= MAX_FINISH_ATTEMPTS:
+            if skipped is not None:
+                skipped.append(folder)
+            continue
+        found.append(folder)
     return found

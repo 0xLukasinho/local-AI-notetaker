@@ -116,6 +116,7 @@ class _StatusLock:
 
     def __init__(self, folder):
         self.path = os.path.join(folder, ".status.lock")
+        self.fd = None
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
@@ -128,14 +129,22 @@ class _StatusLock:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.05)
+        # The holder is gone or stuck: take the lock over. Two waiters can
+        # reach this line together; the loser carries on without the lock
+        # rather than failing the status write it was about to make.
         try:
             os.unlink(self.path)
         except OSError:
             pass
-        self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+        except FileExistsError:
+            self.fd = None
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self.fd is None:
+            return False
         try:
             os.close(self.fd)
         except OSError:
@@ -263,6 +272,7 @@ def begin_session(
             "mode": mode,
             "transcript_only": bool(transcript_only),
             "started_at": now,
+            "started_unix": time.time(),
             "break_ok": bool(break_ok),
             "meeting_name": meeting_name,
         },
@@ -324,17 +334,17 @@ def stop_requested(folder, control_dir, pid=None):
     """True when this session should stop.
 
     Honors a STOP file in the session folder, and a well-known stop request
-    under the control directory when it names this pid or this folder.
-    A stale request for a different session is ignored.
+    under the control directory when it names this folder. A stale request
+    for a different session is ignored. ``pid`` is accepted for old callers
+    and not used.
     """
     if os.path.isfile(session_stop_path(folder)):
         return True
     request = read_stop_request(control_dir)
     if not request:
         return False
-    pid = os.getpid() if pid is None else pid
-    if request.get("pid") == pid:
-        return True
+    # Matched by folder only. A pid is reused by the system sooner or later,
+    # and an old request must not stop a new recording that got the same pid.
     requested_folder = request.get("folder")
     if requested_folder and os.path.abspath(requested_folder) == os.path.abspath(folder):
         return True
@@ -413,8 +423,137 @@ def signal_ctrl_break(pid):
         return False
 
 
+def process_start_unix(pid, run=None, now=None):
+    """Wall-clock time `pid` started, or None when it cannot be read."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        return _process_start_unix_windows(pid)
+    import subprocess
+
+    try:
+        completed = (run or subprocess.run)(
+            ["ps", "-o", "etime=", "-p", str(pid)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return None
+    elapsed = _parse_etime((getattr(completed, "stdout", "") or "").strip())
+    if elapsed is None:
+        return None
+    return (time.time() if now is None else float(now)) - elapsed
+
+
+def _parse_etime(text):
+    """Seconds from ps ``etime``: ``[[dd-]hh:]mm:ss``."""
+    if not text:
+        return None
+    days = 0
+    if "-" in text:
+        head, text = text.split("-", 1)
+        try:
+            days = int(head)
+        except ValueError:
+            return None
+    parts = text.split(":")
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        return None
+    if len(numbers) == 2:
+        hours, minutes, seconds = 0, numbers[0], numbers[1]
+    elif len(numbers) == 3:
+        hours, minutes, seconds = numbers
+    else:
+        return None
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def _process_start_unix_windows(pid):
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return None
+        try:
+            created = wintypes.FILETIME()
+            other = (wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME())
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(other[0]),
+                ctypes.byref(other[1]),
+                ctypes.byref(other[2]),
+            ):
+                return None
+            ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+            return ticks / 10_000_000.0 - 11644473600.0
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+# How much later than the lock a process may have started and still be its
+# owner. The lock is written by the process itself, so the true value is
+# negative; the margin covers clock rounding in ``ps``.
+_OWNER_START_MARGIN_SECONDS = 5.0
+_owner_checks = {}
+
+
+def _lock_written_unix(data):
+    value = data.get("started_unix")
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = data.get("started_at")
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(str(text)).timestamp()
+    except ValueError:
+        return None
+
+
+def owner_is_original(data, start_of=None):
+    """False when the lock's pid now belongs to a process started later.
+
+    A recorder that was killed leaves active.json behind. Its pid can be
+    handed to an unrelated program, which would then look like a live
+    recording for as long as that program runs. Unknown answers count as
+    True, so a failed lookup never frees a live recording's lock.
+    """
+    pid = data.get("pid")
+    written = _lock_written_unix(data)
+    if written is None:
+        return True
+    key = (pid, written)
+    if key in _owner_checks:
+        return _owner_checks[key]
+    started = (start_of or process_start_unix)(pid)
+    if started is None:
+        return True
+    verdict = started <= written + _OWNER_START_MARGIN_SECONDS
+    _owner_checks.clear()
+    _owner_checks[key] = verdict
+    return verdict
+
+
 def live_session(control_dir, ignore_pid=None):
-    """Return the active-session record when its pid is still running."""
+    """Return the active-session record when its recorder is still running."""
     data = read_active(control_dir)
     if not data:
         return None
@@ -422,6 +561,9 @@ def live_session(control_dir, ignore_pid=None):
     if ignore_pid is not None and pid == ignore_pid:
         return None
     if not pid_alive(pid):
+        _owner_checks.clear()
+        return None
+    if not owner_is_original(data):
         return None
     return data
 
