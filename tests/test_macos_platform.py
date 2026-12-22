@@ -1,3 +1,4 @@
+import sys
 """Platform behavior that the macOS watcher adds, and the Windows checks it must not change."""
 
 import subprocess
@@ -201,6 +202,7 @@ def test_capture_backend_keeps_avfoundation_unless_the_helper_is_used():
     assert tracks[-4:] == ["--self", "/tmp/audio-self.wav", "--others", "/tmp/audio-others.wav"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS paths and helper")
 def test_launchd_plist_runs_supervise_and_has_no_windows_paths(tmp_path):
     control = tmp_path / "ctrl"
     control.mkdir()

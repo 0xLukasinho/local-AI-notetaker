@@ -29,6 +29,30 @@ def atomic_write_text(path, text):
         raise
 
 
+def atomic_write_bytes(path, data):
+    """Write `data` to `path` unchanged, via a temp file in the same directory.
+
+    For copies that must match their source byte for byte. Text mode turns
+    every line ending into CR LF on Windows, which changed an archived
+    transcript and made its checksum wrong.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".partial")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def atomic_write_json(path, payload):
     """Serialize `payload` as JSON and write it atomically."""
     text = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True)

@@ -542,13 +542,13 @@ def archive_transcript(folder, config):
     target_dir = os.path.join(base, os.path.basename(folder))
     os.makedirs(target_dir, exist_ok=True)
     target = os.path.join(target_dir, "transcript.txt")
-    from meeting_notes.atomic_io import atomic_write_text
+    from meeting_notes.atomic_io import atomic_write_bytes, atomic_write_text
 
-    atomic_write_text(target, data.decode("utf-8"))
+    atomic_write_bytes(target, data)
     extra = os.path.join(folder, "transcript.json")
     if os.path.isfile(extra):
-        with open(extra, "r", encoding="utf-8") as handle:
-            atomic_write_text(os.path.join(target_dir, "transcript.json"), handle.read())
+        with open(extra, "rb") as handle:
+            atomic_write_bytes(os.path.join(target_dir, "transcript.json"), handle.read())
     atomic_write_text(os.path.join(target_dir, "transcript.sha256"), f"{digest}  transcript.txt\n")
     with open(target, "rb") as handle:
         if hashlib.sha256(handle.read()).hexdigest() != digest:
