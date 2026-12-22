@@ -48,11 +48,9 @@ def _enable_cuda_dlls():
 
 # Spelling hint for Whisper (initial_prompt). Config `whisper_vocabulary`
 # replaces it; an empty string turns it off.
-DEFAULT_VOCABULARY = (
-    "Greek, greek.fi, Bebop, Base, Base Batches, Coinbase, Coinbase Ventures, "
-    "Uniswap, PancakeSwap, Aerodrome, Kyber, Zircuit, Katana, ERC-20, RFQ, DeFi, "
-    "onchain, options, strike, expiry, collateral, Cyfrin, Quantstamp, Bailsec."
-)
+from meeting_notes.config import Config as _Config
+
+DEFAULT_VOCABULARY = _Config.whisper_vocabulary
 
 
 # Process-wide defaults set from config by the CLI before transcribing, so

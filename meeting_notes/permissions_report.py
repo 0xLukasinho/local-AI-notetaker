@@ -57,19 +57,10 @@ def read_screen_permission(helper=None, run=None):
     forced = screen_permission_for_platform()
     if forced:
         return forced
-    explicit = helper is not None
     helper = find_capture_helper(purpose="probe") if helper is None else helper
     if not helper:
         return "missing"
-    status = _check_one_helper(helper, run)
-    if not explicit and status == "missing":
-        from meeting_notes.macos_capture import fallback_probe_helper, is_signed_helper
-
-        if is_signed_helper(helper):
-            fallback = fallback_probe_helper(exclude=helper)
-            if fallback and _check_one_helper(fallback, run) == "granted":
-                return "granted"
-    return status
+    return _check_one_helper(helper, run)
 
 
 def request_screen_permission(helper=None, run=None):

@@ -89,18 +89,18 @@ def is_signed_helper(path, home=None):
 def find_capture_helper(environ=None, home=None, purpose="record"):
     """Return the helper executable, or None when it has not been built.
 
-    `purpose` is "record" or "probe". The signed helper is preferred once
-    verified for that purpose; otherwise the older ad-hoc helper is used.
+    The signed helper built by scripts/install_macos.sh is the only helper.
+    `purpose` ("record" or "probe") is accepted for older callers; both use
+    the same binary. An older install that only has the unsigned helper
+    still finds it through the candidate paths.
     """
     environ = os.environ if environ is None else environ
     override = (environ.get(HELPER_ENV) or "").strip()
     if override:
         return override if os.path.isfile(override) else None
     signed = signed_helper_path(home)
-    status = signed_helper_status(home)
-    if os.path.isfile(signed) and status.get("record_ok"):
-        if purpose == "record" or status.get("screen_recording"):
-            return signed
+    if os.path.isfile(signed):
+        return signed
     for path in capture_helper_candidates(home):
         if os.path.isfile(path):
             return path
@@ -253,40 +253,6 @@ def titles_need_permission(payload):
     if not windows:
         return False
     return all(not str(item.get("title") or "").strip() for item in windows)
-
-
-def retire_shim(home=None):
-    """Move the legacy DYLD shim aside and point the helper symlink at the signed app.
-
-    Safe to call more than once. Returns the backup path, or None when there
-    was no shim directory to move.
-    """
-    import time
-
-    root = os.path.join(home or os.path.expanduser("~"), ".meeting-notes")
-    shim = os.path.join(root, "shim")
-    moved = None
-    if os.path.isdir(shim):
-        backups = os.path.join(root, "backups")
-        os.makedirs(backups, exist_ok=True)
-        dest = os.path.join(backups, "shim-" + time.strftime("%Y%m%d%H%M%S"))
-        os.rename(shim, dest)
-        moved = dest
-    signed = signed_helper_path(home)
-    link = os.path.join(root, "bin", "meeting-audio-capture")
-    if os.path.isfile(signed):
-        if os.path.islink(link) or os.path.isfile(link):
-            os.remove(link)
-        os.symlink(signed, link)
-    return moved
-
-def fallback_probe_helper(exclude=None, home=None):
-    """Older capture helper candidate when the signed helper lacks Screen Recording."""
-    excluded = os.path.abspath(exclude) if exclude else None
-    for path in capture_helper_candidates(home):
-        if os.path.isfile(path) and (excluded is None or os.path.abspath(path) != excluded):
-            return path
-    return None
 
 
 def refresh_signed_screen_recording(home=None, run=None):

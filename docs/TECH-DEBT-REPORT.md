@@ -72,6 +72,23 @@ tests. Status per item of sections 2 and 4:
 | E10 | partly | Removed in the recorder path; the one in `session_finish.py` remains. |
 | E2, E4 to E8, E11, E12 | open | |
 
+### Phase 1 clean-up (branch `refactor/phase-1-cleanup`, 2026-12-22)
+
+The fixes above were merged in PR #19. This branch changes structure, not
+behaviour, with three small exceptions listed last.
+
+| Item | Status | What changed |
+|---|---|---|
+| B4 | fixed | One capture helper. The signed helper has Screen Recording; the old helper, the tap-fix shim and the second-helper fallback are removed. The helper lookup no longer depends on the marker file. |
+| D3 | partly | Recording and finishing a session moved from `cli.py` (1,648 lines to 1,352) into `meeting_notes/pipeline.py`: `record_session(request, hooks)` raises `SessionError` and never calls `sys.exit`. `reprocess` is still in `cli.py`. |
+| Dead code | fixed | `summarizer_local.py`, the shim source, `list_audio_devices`, `watcher.pid`, `.env.example` removed. Whisper vocabulary and the default Claude model each have one definition. |
+| E11 | fixed | `meeting-notes extension` with no subcommand no longer crashes. |
+| D5 (part) | fixed | A watcher session no longer replaces the clipboard with its notes. |
+| C10 (part) | fixed | A slow call-detection probe is cached from when it finished. |
+
+Next: phases 2 and 3 are specified in
+`docs/plans/2026-12-22-multi-user-design.md`.
+
 To install: `scripts/install_macos.sh` (rebuilds and re-signs the helper),
 then `meeting-notes selftest --capture`, then reload the extension in
 `chrome://extensions` (version 1.6.1).

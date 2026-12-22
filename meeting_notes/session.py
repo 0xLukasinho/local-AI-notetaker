@@ -14,7 +14,6 @@ from meeting_notes.atomic_io import atomic_write_json
 
 ACTIVE_FILENAME = "active.json"
 STOP_REQUEST_FILENAME = "stop-request.json"
-WATCHER_PID_FILENAME = "watcher.pid"
 OUTBOX_DIRNAME = "outbox"
 STOP_FILENAME = "STOP"
 STATUS_FILENAME = "status.json"
@@ -570,34 +569,3 @@ def live_session(control_dir, ignore_pid=None):
 
 def outbox_dir(control_dir):
     return os.path.join(control_dir, OUTBOX_DIRNAME)
-
-
-def watcher_pid_path(control_dir):
-    return os.path.join(control_dir, WATCHER_PID_FILENAME)
-
-
-def write_watcher_pid(control_dir, pid=None):
-    os.makedirs(control_dir, exist_ok=True)
-    path = watcher_pid_path(control_dir)
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(str(os.getpid() if pid is None else pid))
-        handle.write("\n")
-
-
-def read_watcher_pid(control_dir):
-    path = watcher_pid_path(control_dir)
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            return int(handle.read().strip())
-    except (OSError, ValueError):
-        return None
-
-
-def clear_watcher_pid(control_dir, pid=None):
-    current = read_watcher_pid(control_dir)
-    if pid is not None and current != pid:
-        return
-    try:
-        os.remove(watcher_pid_path(control_dir))
-    except OSError:
-        pass

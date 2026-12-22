@@ -39,11 +39,8 @@ Logs: `~/.meeting-notes/watch.log` (watcher), `<session>/recorder.log`,
   list: the tap captured no process and wrote digital silence. Fixed in
   `native/macos/MeetingAudioCapture.swift` (plus App Nap opt-out, a capped mix
   buffer, and a writer paced by the microphone clock).
-* The installed helper from Nov 16 is ad-hoc signed. macOS privacy grants for
-  an ad-hoc binary are keyed to its exact hash, so any rebuild silently drops
-  them. Until the signed helper is verified, the old helper keeps recording
-  with `~/.meeting-notes/shim/libtapfix.dylib` (forces the tap exclusive at
-  run time; the binary and its grants stay unchanged).
+* There is one capture helper, `MeetingAudioCapture-signed.app`. The older
+  ad-hoc helper and its run-time shim were removed in December 2026.
 
 ### TCC-safe install path (signed helper)
 
@@ -56,19 +53,28 @@ Its designated requirement is
 `identifier "com.meeting-notes.audio-capture" and certificate leaf = H"<cert>"`,
 which does not change when the helper is rebuilt, so grants survive updates.
 
-One-time switch (the only manual step, ever):
+One-time steps on a new Mac:
 
 ```bash
 ~/.meeting-notes/venv/bin/meeting-notes selftest --verify-signed
+~/.meeting-notes/venv/bin/meeting-notes permissions request
 ```
 
-Click **Allow** when macOS asks whether *Meeting Audio Capture* may record
-audio. The command records a test clip with the signed helper; only if the
-remote track is non-silent and >= 95 % of wall clock does it write
-`~/.meeting-notes/bin/.signed-helper-verified.json`. From then on recording
-uses the signed helper (no shim is loaded), and the next installer run moves
-the shim to `~/.meeting-notes/backups/`. Window-title probing keeps using the
-old helper unless the signed one also has Screen Recording.
+The first plays a test clip; click **Allow** when macOS asks whether
+*Meeting Audio Capture* may record audio. It passes only if the remote
+track is non-silent and at least 95 % of the wall-clock time was captured.
+The second asks for *Screen & System Audio Recording*, which Slack huddle
+detection needs to read window titles. Switch the entry on in System
+Settings > Privacy & Security. It is listed as `MeetingAudioCapture-signed`.
+
+If the entry is on and `meeting-notes permissions check` still says
+`missing`, the entry belongs to an older build of the helper. Clear it and
+ask again:
+
+```bash
+tccutil reset ScreenCapture com.meeting-notes.audio-capture
+~/.meeting-notes/venv/bin/meeting-notes permissions request
+```
 
 ### System audio: process tap, then ScreenCaptureKit
 

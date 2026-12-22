@@ -39,7 +39,6 @@ from meeting_notes.device_log import DEVICE_LOG_FILENAME, read_new_device_events
 from meeting_notes.meet_detect import session_name
 from meeting_notes.session import (
     allocate_meeting_dir,
-    clear_watcher_pid,
     iso_now,
     live_session,
     outbox_dir,
@@ -47,7 +46,6 @@ from meeting_notes.session import (
     read_status,
     request_stop,
     update_status,
-    write_watcher_pid,
     LOG_FILENAME,
 )
 
@@ -1201,7 +1199,6 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
     version = package_version()
     started = time.time()
     write_instance(control_dir, os.getpid(), version, started)
-    write_watcher_pid(control_dir)
     # Read the previous beat before this process overwrites it. That gap is
     # how long the watcher was down.
     previous_heartbeat = read_heartbeat(control_dir)
@@ -1361,7 +1358,6 @@ def serve(config, control_dir, output_dir, sleep=None, monotonic=None):
             heartbeat.beat(force=True, state="idle")
         except Exception:
             logger.exception("Could not write the final heartbeat")
-        clear_watcher_pid(control_dir, pid=os.getpid())
         clear_instance(control_dir, pid=os.getpid())
         logger.info("Watcher stopped: pid=%s reason=%s", os.getpid(), stop_reason)
         lock.release()
