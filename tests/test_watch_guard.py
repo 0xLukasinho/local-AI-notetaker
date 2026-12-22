@@ -656,7 +656,7 @@ def test_popen_fallback_is_logged_at_info_without_the_powershell_error(tmp_path,
         )
 
     monkeypatch.setattr(watch_guard, "_spawn_wmi", boom)
-    monkeypatch.setattr(watch_guard, "_spawn_popen", lambda _argv, _reason: None)
+    monkeypatch.setattr(watch_guard, "_spawn_popen", lambda _argv, _reason, *_rest: None)
     monkeypatch.setattr(watch_guard.sys, "platform", "win32")
     method = spawn_watcher(str(tmp_path), "ensure start: no watcher is running", log=log)
     assert method == "popen-fallback"

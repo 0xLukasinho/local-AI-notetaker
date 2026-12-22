@@ -84,6 +84,34 @@ fi
 "${PY}" -m pip install -q numpy
 "${PY}" -c "import meeting_notes, numpy; print('package ok')"
 
+# Record what was installed, so `meeting-notes --version` and a bug report can
+# say which code is running. Nothing wrote this file before, and the copy on
+# disk named a commit that was two releases old.
+COMMIT="$(git -C "${ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"
+BRANCH="$(git -C "${ROOT}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+DIRTY=false
+if [[ -n "$(git -C "${ROOT}" status --porcelain 2>/dev/null)" ]]; then DIRTY=true; fi
+"${PY}" - "${CONTROL}/installed-from.json" "${COMMIT}" "${BRANCH}" "${DIRTY}" <<'PYSTAMP'
+import json, os, sys, time
+path, commit, branch, dirty = sys.argv[1:5]
+tmp = path + ".partial"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(
+        {
+            "commit": commit,
+            "branch": branch,
+            "dirty": dirty == "true",
+            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "source": "scripts/install_macos.sh",
+        },
+        handle,
+        indent=2,
+    )
+    handle.write("\n")
+os.replace(tmp, path)
+PYSTAMP
+echo "installed from ${BRANCH} @ ${COMMIT:0:12} (uncommitted changes: ${DIRTY})"
+
 say_step "3/6 capture helper (stable signing identity)"
 mkdir -p "${SIGN_DIR}" "${BIN}"
 chmod 700 "${SIGN_DIR}"

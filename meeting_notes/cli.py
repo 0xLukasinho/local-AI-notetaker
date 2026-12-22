@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from datetime import date
 
 from meeting_notes.autostart import (
@@ -13,9 +14,9 @@ from meeting_notes.autostart import (
     uninstall_autostart,
 )
 from meeting_notes.call_sources import SOURCE_GOOGLE_MEET
-from meeting_notes.config import Config, ConfigError, load_config
+from meeting_notes.config import Config, ConfigError, config_warnings, load_config
 from meeting_notes.deliver import DeliveryError, deliver_folder
-from meeting_notes.recorder import record_audio, stop_recording
+from meeting_notes.recorder import record_audio, recorder_ended, stop_recording
 from meeting_notes.session import (
     STATE_DONE,
     STATE_FAILED,
@@ -28,6 +29,7 @@ from meeting_notes.session import (
     live_session,
     pid_alive,
     read_active,
+    read_status,
     read_watcher_pid,
     request_stop,
     slugify,
@@ -188,13 +190,16 @@ def _load_config_lenient():
     so it is reported and ignored.
     """
     try:
-        return load_config(control_dir=CONTROL_DIR)
+        config = load_config(control_dir=CONTROL_DIR)
     except ConfigError as exc:
         print(
             f"Warning: could not read meeting-notes config ({exc}); using defaults.",
             file=sys.stderr,
         )
         return Config()
+    for line in config_warnings(config):
+        print(f"Warning: {line}", file=sys.stderr)
+    return config
 
 
 def _begin_recording(audio_path, separate_tracks):
@@ -205,12 +210,72 @@ def _begin_recording(audio_path, separate_tracks):
     captions, the same way Windows does. A test double that only accepts a
     path keeps the single mixed recording.
     """
-    if separate_tracks and sys.platform in ("win32", "darwin"):
-        try:
-            return record_audio(audio_path, separate_tracks=True)
-        except TypeError:
-            return record_audio(audio_path)
+    if separate_tracks and sys.platform in ("win32", "darwin") and _takes_tracks(record_audio):
+        return record_audio(audio_path, separate_tracks=True)
     return record_audio(audio_path)
+
+
+def _takes_tracks(function):
+    """Whether `function` accepts ``separate_tracks``.
+
+    Asked up front. Catching TypeError around the call instead would also
+    swallow a real TypeError from inside the recorder and silently fall back
+    to one mixed track, which loses speaker names.
+    """
+    import inspect
+
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return True
+    return "separate_tracks" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+
+def _wav_seconds(path):
+    """Length of a WAV file from its size, or None. Works on an unfinalised header."""
+    import wave
+
+    try:
+        with wave.open(path, "rb") as handle:
+            rate = handle.getframerate()
+            width = handle.getsampwidth() * handle.getnchannels()
+        if not rate or not width:
+            return None
+        return max(0, os.path.getsize(path) - 44) / float(rate * width)
+    except Exception:
+        return None
+
+
+def _check_recording_length(meeting_dir, audio_path, wall_seconds):
+    """Record how much audio was captured against how long the recorder ran.
+
+    A large gap means capture stalled or ended early. It is written to
+    status.json and printed, so a short recording is noticed the same day
+    and not when someone reads the transcript.
+    """
+    audio_seconds = _wav_seconds(audio_path)
+    if audio_seconds is None:
+        return None
+    updates = {
+        "audio_seconds": round(audio_seconds, 1),
+        "recording_wall_seconds": round(wall_seconds, 1),
+    }
+    missing = wall_seconds - audio_seconds
+    if wall_seconds >= 30 and audio_seconds < 0.85 * wall_seconds:
+        updates["audio_shortfall_seconds"] = round(missing, 1)
+        print(
+            "Warning: %.0f s of audio was captured in a recording that ran %.0f s "
+            "(%.0f s missing). Capture stalled or ended early."
+            % (audio_seconds, wall_seconds, missing),
+            file=sys.stderr,
+        )
+    try:
+        update_status(meeting_dir, updates)
+    except Exception:
+        pass
+    return updates
 
 
 def _uses_meet_speaker_bridge(source):
@@ -259,7 +324,58 @@ def _stop_speaker_bridge(bridge):
         pass
 
 
-def _write_transcript(meeting_dir, config, whisper_model, language):
+def _keep_previous_transcript(meeting_dir):
+    """Copy transcript.txt / .json aside before `reprocess` replaces them."""
+    import shutil
+
+    for name in ("transcript.txt", "transcript.json"):
+        source = os.path.join(meeting_dir, name)
+        if not os.path.isfile(source):
+            continue
+        root, ext = os.path.splitext(name)
+        try:
+            shutil.copy2(source, os.path.join(meeting_dir, root + ".previous" + ext))
+        except OSError:
+            pass
+
+
+def _send_again_after_reprocess(meeting_dir, config):
+    """A watcher session's new transcript replaces the copies sent earlier.
+
+    Without this the webhook receiver and the archive folder kept the old
+    text (old names, old wording) while the session folder had the new one.
+    """
+    status = read_status(meeting_dir) or {}
+    if status.get("mode") != "watch":
+        return
+    if getattr(config, "transcript_archive_dir", ""):
+        try:
+            from meeting_notes.deliver import archive_transcript
+
+            path = archive_transcript(meeting_dir, config)
+            update_status(meeting_dir, {"archived_to": path, "archive_error": None})
+            print(f"Archive updated: {path}")
+        except Exception as exc:
+            print(f"Archive not updated: {exc}", file=sys.stderr)
+    if not getattr(config, "webhook_url", ""):
+        return
+    update_status(meeting_dir, {"delivered": False})
+    try:
+        ok = deliver_folder(meeting_dir, config, control_dir=CONTROL_DIR, log=_DeliverLog())
+    except DeliveryError as exc:
+        print(f"Not delivered again: {exc}", file=sys.stderr)
+        return
+    if ok:
+        print("New transcript delivered to the webhook.")
+    else:
+        print(
+            "Delivery failed; the new transcript is in the outbox and "
+            "`meeting-notes watch` will retry it.",
+            file=sys.stderr,
+        )
+
+
+def _write_transcript(meeting_dir, config, whisper_model, language, reuse_words=False):
     """Transcribe and, when speaker labels are possible, name each line.
 
     The same path the watcher uses (session_finish.write_transcript), so a
@@ -267,12 +383,14 @@ def _write_transcript(meeting_dir, config, whisper_model, language):
     """
     from meeting_notes.session_finish import write_transcript
 
+    extra = {"reuse_words": True} if reuse_words else {}
     text = write_transcript(
         meeting_dir,
         config,
         whisper_model,
         language,
         transcribe_plain=lambda path: transcribe(path, model_size=whisper_model, language=language),
+        **extra,
     )
     _print_speaker_summary(meeting_dir)
     return text
@@ -466,13 +584,31 @@ def cmd_start(args):
             raise
         if bridge is not None:
             bridge.mark_audio_start()
+        recording_began = time.monotonic()
+        ended_early = {"value": False}
+
+        def _should_stop():
+            if stop_requested(meeting_dir, CONTROL_DIR):
+                return True
+            if recorder_ended(handle):
+                ended_early["value"] = True
+                return True
+            return False
 
         try:
-            _wait_for_stop(
-                stop_event,
-                should_stop=lambda: stop_requested(meeting_dir, CONTROL_DIR),
-            )
+            _wait_for_stop(stop_event, should_stop=_should_stop)
         finally:
+            recording_wall = time.monotonic() - recording_began
+            if ended_early["value"]:
+                print(
+                    "Error: the recorder stopped by itself after %.0f s. "
+                    "Transcribing what was captured." % recording_wall,
+                    file=sys.stderr,
+                )
+                try:
+                    update_status(meeting_dir, {"recorder_ended_early": True})
+                except Exception:
+                    pass
             print("\nStopping recording...")
             if handle is not None:
                 try:
@@ -499,6 +635,7 @@ def cmd_start(args):
                 "left_at": stopped_at,
             },
         )
+        _check_recording_length(meeting_dir, audio_path, recording_wall)
         from meeting_notes.session_finish import SessionFinishError, finish_folder
         from meeting_notes.transcriber import transcribe_paths
 
@@ -626,9 +763,15 @@ def cmd_reprocess(args):
                 "transcript_only": True,
             },
         )
-        transcript = _write_transcript(meeting_dir, config, whisper_model, language)
+        _keep_previous_transcript(meeting_dir)
+        transcript = _write_transcript(
+            meeting_dir, config, whisper_model, language,
+            reuse_words=bool(getattr(args, "names_only", False)),
+        )
         print(f"Transcript saved: {transcript_file}")
         print("Transcript-only mode: skipping note generation.")
+        if not getattr(args, "no_deliver", False):
+            _send_again_after_reprocess(meeting_dir, config)
         _maybe_delete_audio(meeting_dir, _wants_keep_audio(args, config))
         update_status(
             meeting_dir,
@@ -649,8 +792,14 @@ def cmd_reprocess(args):
         print(f"Reprocessing: {meeting_name}")
 
         print("\n--- Transcription ---")
-        transcript = _write_transcript(meeting_dir, config, whisper_model, language)
+        _keep_previous_transcript(meeting_dir)
+        transcript = _write_transcript(
+            meeting_dir, config, whisper_model, language,
+            reuse_words=bool(getattr(args, "names_only", False)),
+        )
         print(f"Transcript saved: {transcript_file}")
+        if not getattr(args, "no_deliver", False):
+            _send_again_after_reprocess(meeting_dir, config)
 
         print("\n--- Note Generation ---")
         notes = generate_notes(transcript, meeting_name, meeting_date, model=model)
@@ -1095,6 +1244,13 @@ def cmd_watch(args):
         config = load_config(control_dir=CONTROL_DIR)
     except ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        try:
+            # Also into watch.log: a watcher that cannot start because of its
+            # config file must say so where people look.
+            logger, _path = configure_watch_logging(CONTROL_DIR)
+            logger.error("Watcher not started: the config file cannot be read: %s", exc)
+        except Exception:
+            pass
         sys.exit(1)
     log_path = os.path.join(CONTROL_DIR, WATCH_LOG_FILENAME)
     sources = []
@@ -1125,10 +1281,44 @@ def _add_transcript_flags(parser):
     )
 
 
+def installed_from(control_dir=None):
+    """What the installer recorded about this copy, or {}."""
+    import json
+
+    path = os.path.join(control_dir or CONTROL_DIR, "installed-from.json")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _version_text():
+    from meeting_notes.watch_guard import package_version
+
+    text = "meeting-notes " + package_version()
+    stamp = installed_from()
+    if stamp.get("commit"):
+        text += " (commit %s" % str(stamp["commit"])[:12]
+        if stamp.get("dirty"):
+            text += ", with uncommitted changes"
+        if stamp.get("installed_at"):
+            text += ", installed %s" % stamp["installed_at"]
+        text += ")"
+    return text
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="meeting-notes",
         description="Privacy-first local meeting notes generator (Mac + Windows)",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=_version_text(),
+        help="Print the version and the commit this copy was installed from",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1141,7 +1331,6 @@ def build_parser():
     start_parser.add_argument(
         "--whisper-model",
         help=f"Whisper model size (default: {DEFAULT_WHISPER_MODEL})",
-        choices=["tiny", "base", "small", "medium", "large"],
     )
     start_parser.add_argument(
         "--language",
@@ -1196,7 +1385,6 @@ def build_parser():
     reprocess_parser.add_argument(
         "--whisper-model",
         help=f"Whisper model size (default: {DEFAULT_WHISPER_MODEL})",
-        choices=["tiny", "base", "small", "medium", "large"],
     )
     reprocess_parser.add_argument(
         "--language",
@@ -1211,6 +1399,19 @@ def build_parser():
         "--keep-audio",
         action="store_true",
         help="Keep audio.wav on disk (default: deleted after notes are generated)",
+    )
+    reprocess_parser.add_argument(
+        "--names-only",
+        action="store_true",
+        help="Name speakers again from the words of the last transcription "
+        "(words.json) without running Whisper; falls back to a full "
+        "transcription when that file is missing or the audio changed",
+    )
+    reprocess_parser.add_argument(
+        "--no-deliver",
+        action="store_true",
+        help="Do not send the new transcript of a watcher session to the "
+        "webhook and archive again",
     )
     _add_transcript_flags(reprocess_parser)
     reprocess_parser.set_defaults(func=cmd_reprocess)
@@ -1243,7 +1444,6 @@ def build_parser():
     process_parser.add_argument(
         "--whisper-model",
         help=f"Whisper model size (default: {DEFAULT_WHISPER_MODEL})",
-        choices=["tiny", "base", "small", "medium", "large"],
     )
     process_parser.add_argument(
         "--language",

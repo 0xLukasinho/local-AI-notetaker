@@ -238,4 +238,20 @@ def stop_recording(process):
             process.stdin.close()
         except Exception:
             pass
-        process.wait(timeout=10)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # A helper that will not exit still holds the WAV files open.
+            # Transcribing them while it writes gives a broken transcript,
+            # and the process would otherwise record on indefinitely.
+            print(
+                "Recorder did not stop within 10 s; killing it.", file=sys.stderr
+            )
+            try:
+                process.kill()
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=5)
+            except Exception:
+                pass

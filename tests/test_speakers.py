@@ -548,7 +548,7 @@ def test_echo_that_whisper_heard_differently_is_dropped_when_meet_says_you_were_
     timeline = MeetTimeline(events, self_keys(events, "Lukas", ["Lukas Müller"]))
     remote = _words(1.0, "the BD pipeline looks great")
     echo = _words(1.05, "the beady pipe line")
-    kept, removed = remove_bleed([echo], remote["words"], timeline)
+    kept, removed = remove_bleed([echo], remote["words"], timeline, evidence=True)
     assert kept == [] and removed == 4
 
 
@@ -569,7 +569,7 @@ def test_short_echo_fragments_are_dropped_where_meet_sent_no_samples():
     remote = _words(20.0, "my brother has a kid and has another one on the way")
     fragment = _words(21.0, "Mamoud does")
     reply = _words(40.0, "yeah that makes sense to me")  # nobody else talking
-    kept, removed = remove_bleed([fragment, reply], remote["words"], timeline)
+    kept, removed = remove_bleed([fragment, reply], remote["words"], timeline, evidence=True)
     assert removed == 2
     assert [w["text"] for w in kept] == ["yeah", "that", "makes", "sense", "to", "me"]
 

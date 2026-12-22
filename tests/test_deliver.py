@@ -225,7 +225,10 @@ def test_urllib_poster_sends_json_and_auth_header(monkeypatch):
 
     import urllib.request
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    class _Opener:
+        open = staticmethod(fake_urlopen)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
     status = urllib_poster(
         "https://example.invalid/hook",
         {"transcript": "[00:00] hi"},
@@ -475,3 +478,68 @@ def test_cmd_deliver_requires_a_webhook(tmp_path, monkeypatch, capsys):
         cli.cmd_deliver(cli.build_parser().parse_args(["deliver", folder.name]))
     assert exc.value.code == 1
     assert "webhook_url is not configured" in capsys.readouterr().err
+
+
+# --- redirects and plain http (December 2026) --------------------------------
+
+
+def _serve(handler_class):
+    import threading
+    from http.server import ThreadingHTTPServer
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_a_redirecting_webhook_is_a_failed_delivery_and_the_token_is_not_forwarded():
+    from http.server import BaseHTTPRequestHandler
+
+    import pytest
+
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:%s/login" % self.server.server_port)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(self.headers.get("X-Webhook-Token"))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = _serve(Handler)
+    try:
+        with pytest.raises(DeliveryError) as excinfo:
+            urllib_poster(
+                "http://127.0.0.1:%s/hook" % server.server_port,
+                {"transcript": "hi"},
+                "X-Webhook-Token",
+                SECRET,
+                5,
+            )
+    finally:
+        server.shutdown()
+    assert "redirects" in str(excinfo.value)
+    assert seen == []  # the login page was never requested, so no token went there
+
+
+def test_plain_http_to_another_machine_is_refused():
+    import pytest
+
+    from meeting_notes.deliver import check_webhook_url
+
+    with pytest.raises(DeliveryError):
+        check_webhook_url("http://example.invalid/hook")
+    with pytest.raises(DeliveryError):
+        check_webhook_url("ftp://example.invalid/hook")
+    check_webhook_url("https://example.invalid/hook")
+    check_webhook_url("http://127.0.0.1:9000/hook")

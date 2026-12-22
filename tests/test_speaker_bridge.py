@@ -240,14 +240,14 @@ def test_inspect_extension_state_detects_chrome_path_mismatch(tmp_path, capsys, 
 
     state = inspect_extension_state(str(control), chrome_dir=str(chrome_dir))
     assert state["chrome_accessible"] is True
-    assert state["installed_version"] == "1.6.0"
+    assert state["installed_version"] == "1.6.1"
     assert len(state["mismatches"]) == 1
     assert state["mismatches"][0]["path_differs"] is True
     assert state["mismatches"][0]["id"] == other_id
 
     # update_loaded=True updates non-git loaded copies in place to keep the Chrome ID.
     install_extension(str(control), 8765, update_loaded=True, chrome_dir=str(chrome_dir))
-    assert json.loads((other / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.6.0"
+    assert json.loads((other / "manifest.json").read_text(encoding="utf-8"))["version"] == "1.6.1"
 
     monkeypatch.setattr(cli, "CONTROL_DIR", str(control))
     monkeypatch.setattr("meeting_notes.extension_install._default_chrome_dir", lambda: str(chrome_dir))

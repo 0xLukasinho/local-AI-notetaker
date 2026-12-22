@@ -126,6 +126,22 @@ _BOOL_FIELDS = {
     "delete_audio_requires_delivery",
 }
 _KNOWN = {item.name for item in fields(Config)}
+# Keys from removed features. Old config files still have them; they are
+# ignored without a warning.
+_RETIRED_PREFIXES = ("diarize", "calendar_")
+_RETIRED = {"hf_token", "voice_profiles", "organizations", "slack_channel_rosters"}
+# Smallest sensible values. Below these the watcher spins or never settles.
+_MINIMUMS = {
+    "join_debounce_seconds": 0.0,
+    "leave_debounce_seconds": 0.0,
+    "poll_interval_seconds": 0.2,
+    "outbox_retry_seconds": 5.0,
+    "transcribe_timeout_seconds": 60.0,
+    "delivery_backoff_seconds": 0.0,
+    "delivery_timeout_seconds": 1.0,
+    "delivery_attempts": 1,
+    "webhook_max_body_bytes": 1024,
+}
 
 
 def load_config(control_dir=None, environ=None, path=None):
@@ -136,9 +152,18 @@ def load_config(control_dir=None, environ=None, path=None):
     data = {}
     if path and os.path.exists(path):
         data = _read_file(path)
-    config = _from_mapping(data)
+    config = _from_mapping(data, path)
     _apply_env(config, environ)
     return config
+
+
+def config_warnings(config):
+    """Problems found while loading that did not stop the load.
+
+    A misspelt key used to be dropped without a word, which is how a typo in
+    ``webhook_url`` turned delivery off. Callers print or log these lines.
+    """
+    return list(getattr(config, "load_warnings", None) or [])
 
 
 def _resolve_path(control_dir, environ):
@@ -182,9 +207,28 @@ def _load_toml(text, path):
         except ValueError as exc:
             raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
     try:
-        return tomllib.loads(text) if text.strip() else {}
+        parsed = tomllib.loads(text) if text.strip() else {}
     except Exception as exc:
         raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
+    return _flatten_tables(parsed)
+
+
+def _flatten_tables(parsed):
+    """Keys under a ``[table]`` header count as root keys.
+
+    This project's config is flat. The built-in parser for Python 3.9 has
+    always read it that way; with ``tomllib`` the same file used to lose
+    every key that sat under a header.
+    """
+    flat = {}
+    for key, value in parsed.items():
+        if isinstance(value, dict):
+            for inner, inner_value in value.items():
+                if not isinstance(inner_value, dict):
+                    flat[inner] = inner_value
+        else:
+            flat[key] = value
+    return flat
 
 
 def _parse_simple_toml(text):
@@ -208,23 +252,50 @@ def _parse_simple_toml(text):
     return data
 
 
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+
+
+def _unescape(body, lineno):
+    out = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        nxt = body[index + 1] if index + 1 < len(body) else ""
+        if nxt in _ESCAPES:
+            out.append(_ESCAPES[nxt])
+            index += 2
+        elif nxt == "u" and index + 6 <= len(body):
+            try:
+                out.append(chr(int(body[index + 2 : index + 6], 16)))
+            except ValueError:
+                raise ValueError(f"line {lineno}: bad \\u escape") from None
+            index += 6
+        else:
+            raise ValueError(f"line {lineno}: unsupported escape \\{nxt}")
+    return "".join(out)
+
+
 def _parse_toml_value(value, lineno):
     if value.startswith('"') or value.startswith("'"):
         quote = value[0]
         end = _matching_quote(value, quote)
         if end is None:
             raise ValueError(f"line {lineno}: unterminated string")
+        rest = value[end + 1 :].strip()
+        if rest and not rest.startswith("#"):
+            raise ValueError(f"line {lineno}: unexpected text after the string: {rest!r}")
         body = value[1:end]
         if quote == '"':
-            body = (
-                body.replace("\\n", "\n")
-                .replace("\\t", "\t")
-                .replace('\\"', '"')
-                .replace("\\\\", "\\")
-            )
+            # One pass, left to right. Replacing "\\n" before "\\\\" turned the
+            # Windows path C:\\Users\\name\\notes into one with a line break.
+            body = _unescape(body, lineno)
         return body
-    if " #" in value:
-        value = value.split(" #", 1)[0].strip()
+    if "#" in value:
+        value = value.split("#", 1)[0].strip()
     lower = value.lower()
     if lower == "true":
         return True
@@ -245,7 +316,7 @@ def _matching_quote(value, quote):
         if escaped:
             escaped = False
             continue
-        if char == "\\":
+        if char == "\\" and quote == '"':
             escaped = True
             continue
         if char == quote:
@@ -253,32 +324,71 @@ def _matching_quote(value, quote):
     return None
 
 
-def _from_mapping(data):
+def _from_mapping(data, path=None):
     kwargs = {}
+    warnings = []
+    where = f" in {path}" if path else ""
     for key, value in data.items():
-        if key not in _KNOWN or value is None:
+        if value is None:
             continue
-        kwargs[key] = _coerce(key, value)
-    return Config(**kwargs)
+        if key not in _KNOWN:
+            if key in _RETIRED or str(key).startswith(_RETIRED_PREFIXES):
+                continue
+            import difflib
+
+            close = difflib.get_close_matches(str(key), sorted(_KNOWN), n=1, cutoff=0.75)
+            hint = f" Did you mean {close[0]}?" if close else ""
+            warnings.append(f"Unknown config key {key!r}{where} is ignored.{hint}")
+            continue
+        try:
+            kwargs[key] = _coerce(key, value, where, warnings)
+        except ConfigError as exc:
+            # One bad value must not stop recording. The key keeps its
+            # default, and the warning says so.
+            warnings.append(f"{exc}. The default is used.")
+    config = Config(**kwargs)
+    config.load_warnings = warnings
+    return config
 
 
-def _coerce(key, value):
+def _coerce(key, value, where="", warnings=None):
     if key in _BOOL_FIELDS:
         if isinstance(value, bool):
             return value
         if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on")
-        return bool(value)
-    if key in _INT_FIELDS:
-        number = int(value)
+            text = value.strip().lower()
+            if text in ("1", "true", "yes", "on"):
+                return True
+            if text in ("0", "false", "no", "off", ""):
+                return False
+        elif isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        raise ConfigError(f"config key {key}{where} must be true or false, not {value!r}")
+    if key in _INT_FIELDS or key in _FLOAT_FIELDS:
+        if isinstance(value, bool):
+            raise ConfigError(f"config key {key}{where} must be a number, not {value!r}")
+        try:
+            number = int(value) if key in _INT_FIELDS else float(value)
+        except (TypeError, ValueError):
+            raise ConfigError(
+                f"config key {key}{where} must be a number, not {value!r}"
+            ) from None
         if key == "speaker_bridge_port" and (number < 1 or number > 65535):
             return 8765
+        minimum = _MINIMUMS.get(key)
+        if minimum is not None and number < minimum:
+            if warnings is not None:
+                warnings.append(
+                    f"config key {key}{where} is {number}; the smallest allowed value "
+                    f"{minimum} is used."
+                )
+            number = type(number)(minimum)
         return number
-    if key in _FLOAT_FIELDS:
-        return float(value)
     if key == "self_name":
         text = str(value).strip()
         return text or "You"
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value)
     return str(value)
 
 

@@ -116,14 +116,45 @@ final class StopFlag: @unchecked Sendable {
 
 final class WavWriter {
     private let handle: FileHandle
-    private var frames: UInt32 = 0
+    private let path: String
+    // 64-bit: a 32-bit counter overflows, and traps, after about 37 hours.
+    private var frames: UInt64 = 0
+    private var appends = 0
+    private var failed = false
     private let sampleRate: UInt32 = 16000
 
     init(path: String) throws {
         let url = URL(fileURLWithPath: path)
         FileManager.default.createFile(atPath: path, contents: nil)
         handle = try FileHandle(forWritingTo: url)
+        self.path = path
         try handle.write(contentsOf: Self.header(dataBytes: 0, sampleRate: sampleRate))
+    }
+
+    // What the header may claim: the WAV size field is 32 bits.
+    private var dataBytes: UInt32 {
+        let bytes = frames * 2
+        return bytes > UInt64(UInt32.max - 36) ? UInt32.max - 36 : UInt32(bytes)
+    }
+
+    // Write the real length into the header while recording. It used to be
+    // written only on a clean exit, so a crash, a kill or a power cut left a
+    // file that said it held no audio.
+    private func refreshHeader() {
+        do {
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: Self.header(dataBytes: dataBytes, sampleRate: sampleRate))
+            try handle.seekToEnd()
+        } catch {
+            noteFailure(error)
+        }
+    }
+
+    private func noteFailure(_ error: Error) {
+        if !failed {
+            failed = true
+            logLine("capture-error: could not write \(path) (\(error)). Is the disk full?")
+        }
     }
 
     func append(_ samples: [Int16]) {
@@ -135,14 +166,23 @@ final class WavWriter {
             var little = sample.littleEndian
             withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
         }
-        try? handle.write(contentsOf: data)
-        frames += UInt32(samples.count)
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            // Do not count audio that never reached the disk.
+            noteFailure(error)
+            return
+        }
+        frames += UInt64(samples.count)
+        appends += 1
+        if appends % 50 == 0 {  // about every five seconds
+            refreshHeader()
+        }
     }
 
     func close() {
-        let bytes = frames * 2
         try? handle.seek(toOffset: 0)
-        try? handle.write(contentsOf: Self.header(dataBytes: bytes, sampleRate: sampleRate))
+        try? handle.write(contentsOf: Self.header(dataBytes: dataBytes, sampleRate: sampleRate))
         try? handle.close()
     }
 
@@ -810,7 +850,7 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
             "to capture the call without BlackHole."
         )
     }
-    let engine = startMicrophone(mix: mix)
+    var engine = startMicrophone(mix: mix)
     if engine == nil && system == nil {
         logLine("capture-error: neither the microphone nor system audio could be opened")
         exit(2)
@@ -840,6 +880,13 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
     var firstFrameWritten = false
     var steps = 0
     var tapRestarts = 0
+    // Microphone stall handling. The microphone used to be the only clock:
+    // when it stopped delivering (the input device changed, e.g. AirPods
+    // connecting), nothing more was written to any file, system audio
+    // included, and nothing was logged.
+    var micIdleSteps = 0
+    var micStalled = false
+    var micEverDelivered = false
     while !flag.isSet() {
         Thread.sleep(forTimeInterval: 0.1)
         steps += 1
@@ -867,7 +914,39 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
         // Pace by the microphone clock (or system audio without a mic), not
         // by the sleep: a throttled sleep used to drop half the audio.
         var available = mix.counts()
-        let clock = engine != nil ? available.mic : available.system
+        if engine != nil {
+            if available.mic > 0 {
+                if micStalled {
+                    logLine("capture: microphone is delivering audio again")
+                }
+                micStalled = false
+                micIdleSteps = 0
+                micEverDelivered = true
+            } else {
+                micIdleSteps += 1
+            }
+            // The first buffer can take several seconds; after that, two
+            // seconds of nothing is a stall.
+            let patience = micEverDelivered ? 20 : 100
+            if !micStalled && micIdleSteps >= patience {
+                micStalled = true
+                logLine(
+                    "capture-warning: the microphone stopped delivering audio; " +
+                    "recording system audio on its own and reopening the microphone"
+                )
+            }
+            if micStalled && (micIdleSteps - patience) % 50 == 0 {
+                // Reopen it now and then every five seconds. A new engine
+                // picks up whatever the default input device is now.
+                engine?.inputNode.removeTap(onBus: 0)
+                engine?.stop()
+                if let fresh = startMicrophone(mix: mix) {
+                    engine = fresh
+                }
+            }
+        }
+        let micPaces = engine != nil && !micStalled
+        let clock = micPaces ? available.mic : available.system
         let count = min(clock, frameCount * 50)
         if count <= 0 {
             continue
@@ -876,7 +955,7 @@ private func record(outputPath: String, selfPath: String?, othersPath: String?) 
         // microphone has delivered is latency, not content still to come.
         // Before the first write that is the whole head start; afterwards it
         // only trims clock drift between the two devices.
-        if engine != nil {
+        if micPaces {
             let surplus = available.system - available.mic
             if surplus > (firstFrameWritten ? syncSlack : 0) {
                 mix.dropSystem(surplus)

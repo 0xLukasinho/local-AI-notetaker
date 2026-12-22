@@ -1,6 +1,9 @@
 """Signed-helper shim retirement, log labels, and screen-recording checks."""
 
 import json
+import sys
+
+import pytest
 import os
 from pathlib import Path
 
@@ -75,6 +78,7 @@ def test_refresh_signed_screen_recording_clears_stale_true_grant(tmp_path):
     assert saved["record_ok"] is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS paths and helper")
 def test_meet_detect_macos_falls_back_when_signed_helper_sees_blank_titles(tmp_path, monkeypatch):
     from meeting_notes import meet_detect_macos
     from meeting_notes.macos_capture import SIGNED_MARKER
@@ -107,6 +111,7 @@ def test_meet_detect_macos_falls_back_when_signed_helper_sees_blank_titles(tmp_p
     assert str(signed) in seen_helpers and str(legacy) in seen_helpers
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS paths and helper")
 def test_read_screen_permission_checks_probe_helper_and_falls_back(tmp_path, monkeypatch):
     from meeting_notes import permissions_report
     from meeting_notes.macos_capture import SIGNED_MARKER

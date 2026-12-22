@@ -65,16 +65,52 @@ class ResponsibleProcess:
                 raise subprocess.TimeoutExpired(self.argv, timeout)
             time.sleep(0.05)
 
+    def kill(self):
+        import signal
+
+        if self.returncode is not None:
+            return
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def terminate(self):
+        import signal
+
+        if self.returncode is not None:
+            return
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
     def communicate(self, timeout=None):
         if self.stdin is not None:
             try:
                 self.stdin.close()
             except OSError:
                 pass
+        # Read while waiting. Waiting first deadlocks once the child has
+        # written more than a pipe holds (about 64 KB).
+        import threading
+
+        results = {}
+
+        def _drain(name, handle):
+            results[name] = _read_all(handle)
+
+        readers = [
+            threading.Thread(target=_drain, args=(name, handle), daemon=True)
+            for name, handle in (("out", self.stdout), ("err", self.stderr))
+            if handle is not None
+        ]
+        for reader in readers:
+            reader.start()
         self.wait(timeout=timeout)
-        out = _read_all(self.stdout)
-        err = _read_all(self.stderr)
-        return out, err
+        for reader in readers:
+            reader.join(timeout=2)
+        return results.get("out", b""), results.get("err", b"")
 
 
 def _read_all(handle):
@@ -240,6 +276,31 @@ def _popen_disclaimed(argv, stdin=None, stdout=None, stderr=None):
     )
 
 
+def _kill_and_reap(process):
+    import signal
+
+    pid = getattr(process, "pid", None)
+    kill = getattr(process, "kill", None)
+    try:
+        if callable(kill):
+            kill()
+        elif pid:
+            os.kill(int(pid), signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=2)
+    except Exception:
+        pass
+    for name in ("stdout", "stderr", "stdin"):
+        stream = getattr(process, name, None)
+        try:
+            if stream is not None:
+                stream.close()
+        except Exception:
+            pass
+
+
 def run_responsible(argv, timeout=8, spawn=None):
     """Capture stdout from a short helper command. Returns (returncode, stdout text)."""
     process = popen_responsible(
@@ -252,6 +313,9 @@ def run_responsible(argv, timeout=8, spawn=None):
     try:
         out, _err = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        # A helper that hangs once tends to stay hung. Left alone, every
+        # poll added another stuck process.
+        _kill_and_reap(process)
         return 124, ""
     text = out.decode("utf-8", "replace") if isinstance(out, bytes) else (out or "")
     return process.returncode, text

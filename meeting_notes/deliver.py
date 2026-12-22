@@ -324,18 +324,55 @@ def _parse_iso(value):
         return None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects.
+
+    urllib follows a 301/302/303 on a POST as a GET with no body and keeps
+    the Authorization header. The transcript was then never posted, the
+    token went to wherever the redirect pointed, and the 200 from that page
+    counted as "delivered".
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def check_webhook_url(url):
+    """Raise DeliveryError unless `url` is https (plain http only to this machine)."""
+    import urllib.parse
+
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme == "https" and parts.hostname:
+        return
+    if parts.scheme == "http" and (parts.hostname or "") in _LOOPBACK_HOSTS:
+        return
+    raise DeliveryError(
+        "webhook_url must start with https:// (the transcript and the token "
+        "would otherwise travel unencrypted)"
+    )
+
+
 def urllib_poster(url, payload, header_name, header_value, timeout):
     """POST JSON. Raises DeliveryError on any HTTP or network failure."""
+    check_webhook_url(url)
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=data, method="POST")
     request.add_header("Content-Type", "application/json")
     if header_name and header_value:
         request.add_header(header_name, header_value)
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read()
             status = getattr(response, "status", 200)
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            raise DeliveryError(
+                f"HTTP {exc.code}: the webhook redirects; set webhook_url to the final address"
+            ) from exc
         raise DeliveryError(f"HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
@@ -505,13 +542,13 @@ def archive_transcript(folder, config):
     target_dir = os.path.join(base, os.path.basename(folder))
     os.makedirs(target_dir, exist_ok=True)
     target = os.path.join(target_dir, "transcript.txt")
-    from meeting_notes.atomic_io import atomic_write_text
+    from meeting_notes.atomic_io import atomic_write_bytes, atomic_write_text
 
-    atomic_write_text(target, data.decode("utf-8"))
+    atomic_write_bytes(target, data)
     extra = os.path.join(folder, "transcript.json")
     if os.path.isfile(extra):
-        with open(extra, "r", encoding="utf-8") as handle:
-            atomic_write_text(os.path.join(target_dir, "transcript.json"), handle.read())
+        with open(extra, "rb") as handle:
+            atomic_write_bytes(os.path.join(target_dir, "transcript.json"), handle.read())
     atomic_write_text(os.path.join(target_dir, "transcript.sha256"), f"{digest}  transcript.txt\n")
     with open(target, "rb") as handle:
         if hashlib.sha256(handle.read()).hexdigest() != digest:

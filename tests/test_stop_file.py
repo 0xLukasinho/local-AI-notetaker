@@ -33,7 +33,7 @@ def test_wait_for_stop_notices_a_stop_file(tmp_path):
     assert event.is_set()
 
 
-def test_stop_request_matches_pid_or_session_folder_only(tmp_path):
+def test_stop_request_matches_the_session_folder_only(tmp_path):
     folder = tmp_path / "session"
     folder.mkdir()
     control = tmp_path / "control"
@@ -43,8 +43,10 @@ def test_stop_request_matches_pid_or_session_folder_only(tmp_path):
     write_stop_request(str(control), pid=99, folder="/other/session")
     assert stop_requested(str(folder), str(control), pid=10) is False
 
+    # A request for another folder that names this pid is an old request
+    # whose pid was reused. It must not stop this recording.
     write_stop_request(str(control), pid=10, folder="/other/session")
-    assert stop_requested(str(folder), str(control), pid=10) is True
+    assert stop_requested(str(folder), str(control), pid=10) is False
 
     write_stop_request(str(control), pid=99, folder=str(folder))
     assert stop_requested(str(folder), str(control), pid=10) is True

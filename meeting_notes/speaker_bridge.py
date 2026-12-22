@@ -8,6 +8,7 @@ appended to speakers.jsonl.
 """
 
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,15 @@ def _body_has_caption(body):
 # Caption snapshots ride along with the speaker sample. A few Meet lines fit
 # well under this; the cap is what stops a hostile page from filling the disk.
 _MAX_BODY = 262144
+
+
+_SAMPLE_KEYS = ("participants", "active", "active_ids", "tiles_visible", "captions", "self")
+
+
+def raw_log_path(path):
+    """speakers.jsonl -> speakers.raw.jsonl, next to it."""
+    root, ext = os.path.splitext(path)
+    return root + ".raw" + (ext or ".jsonl")
 
 
 class SpeakerBridge:
@@ -160,7 +170,13 @@ class SpeakerBridge:
                 self._append(moment, body)
 
     def record(self, body):
-        """Append one sample. Returns the stored event, or a queued marker."""
+        """Append one sample. Returns the stored event, or a queued marker.
+
+        A body with none of the fields the extension sends is refused. Stored,
+        it would read as "Meet was watching and nobody was highlighted".
+        """
+        if not any(key in body for key in _SAMPLE_KEYS):
+            return None
         now = self._clock()
         with self._lock:
             if self._audio_start is None:
@@ -196,7 +212,31 @@ class SpeakerBridge:
         with open(self.path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
+        self._append_raw(stamped)
         return event
+
+    def _append_raw(self, stamped):
+        """Keep the sample exactly as the extension sent it.
+
+        speakers.jsonl holds the cleaned-up form. If the clean-up drops or
+        misreads a field, as it did with ``tiles_visible``, the original is
+        the only way to repair recordings that already exist.
+        """
+        try:
+            raw = dict(stamped)
+            # Caption text is the one bulky part, and naming needs only who
+            # spoke. Keep the speakers, drop the words.
+            captions = raw.get("captions")
+            if isinstance(captions, list):
+                raw["captions"] = [
+                    {"speaker": entry.get("speaker") or entry.get("name")}
+                    for entry in captions[:8]
+                    if isinstance(entry, dict)
+                ]
+            with open(raw_log_path(self.path), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            pass
 
     def stop(self):
         server = self.httpd
