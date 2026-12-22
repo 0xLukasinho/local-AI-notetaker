@@ -342,11 +342,11 @@ def check_helper(report):
                 "(one-time, System Settings > Privacy & Security). The process tap still records.",
             )
     else:
-        shim = os.path.expanduser("~/.meeting-notes/shim/libtapfix.dylib")
-        if os.path.isfile(shim):
-            report.add(WARN, "capture helper", "legacy ad-hoc helper + tap-fix shim (works; switch with `selftest --verify-signed`)")
-        else:
-            report.add(WARN, "capture helper", "legacy ad-hoc helper without the shim: built before the isExclusive fix it records silence")
+        report.add(
+            WARN,
+            "capture helper",
+            "not the signed helper built by scripts/install_macos.sh; run the installer",
+        )
     try:
         requirement = subprocess.run(["codesign", "-d", "-r-", helper], capture_output=True, text=True, timeout=10)
         lines = (requirement.stdout + "\n" + requirement.stderr).splitlines()
@@ -426,13 +426,7 @@ def run(args, config, out=None):
                 captured = judge_sync(folder, report) and captured
             if captured and args.verify_signed:
                 _write_signed_marker(helper)
-                from meeting_notes.macos_capture import retire_shim
-
-                backup = retire_shim()
-                note = "verified; recording now uses it (shim no longer loaded)"
-                if backup:
-                    note += f"; shim moved to {backup}"
-                report.add(PASS, "signed helper", note)
+                report.add(PASS, "signed helper", "verified")
             if captured and args.e2e:
                 write_meet_timeline(folder, turns, result["play_started_epoch"])
                 text, document = name_capture(folder, config, model=args.model)

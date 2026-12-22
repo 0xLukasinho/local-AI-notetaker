@@ -12,18 +12,13 @@
 #      code-signing identity kept in its own keychain
 #      (~/.meeting-notes/signing). The identity never changes, so the
 #      designated requirement - and therefore the macOS privacy grants - stay
-#      valid across every future rebuild. Installed beside the old helper as
-#      MeetingAudioCapture-signed.app; the old helper is never rebuilt;
+#      valid across every future rebuild. Installed as
+#      MeetingAudioCapture-signed.app;
 #   4. migrates config.toml (adds new keys, comments out retired voice /
 #      calendar naming keys), with a backup; never prints secrets;
 #   5. (re)writes the LaunchAgent through `meeting-notes watch --install`
 #      (ProcessType Interactive) and restarts the watcher only when idle;
 #   6. runs `meeting-notes selftest`.
-#
-# Once `meeting-notes selftest --verify-signed` passed (needs one Allow click
-# for the signed helper), recording uses the signed helper and the old
-# helper's tap-fix shim is no longer loaded; this script then removes the
-# shim and the old helper on its next run.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -244,21 +239,15 @@ PYCFG
 say_step "5/6 LaunchAgent + watcher"
 wait_idle
 "${PY}" -m meeting_notes.cli watch --install
-if [[ -f "${CONTROL}/bin/.signed-helper-verified.json" ]]; then
-  echo "signed helper verified: removing the legacy shim (kept as a backup in ${CONTROL}/backups)"
-  mkdir -p "${CONTROL}/backups"
-  if [[ -d "${CONTROL}/shim" ]]; then mv "${CONTROL}/shim" "${CONTROL}/backups/shim-$(date +%Y%m%d%H%M%S)"; fi
-fi
 
 say_step "6/6 selftest"
 "${PY}" -m meeting_notes.cli selftest || true
 if [[ ! -f "${CONTROL}/bin/.signed-helper-verified.json" ]]; then
   cat <<MSG
 
-One-time step to switch to the signed helper (permissions then survive all
-future updates):  ${PY} -m meeting_notes.cli selftest --verify-signed
+One-time step on a new Mac:  ${PY} -m meeting_notes.cli selftest --verify-signed
 and click "Allow" when macOS asks whether "Meeting Audio Capture" may record
-audio (system audio and microphone). Until then the current helper keeps
-recording with the tap-fix shim, so nothing breaks.
+audio (system audio and microphone). It plays a short test clip and confirms
+the helper hears it.
 MSG
 fi

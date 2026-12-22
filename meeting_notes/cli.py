@@ -1,10 +1,7 @@
 import argparse
 import os
-import signal
 import subprocess
 import sys
-import threading
-import time
 from datetime import date
 
 from meeting_notes.autostart import (
@@ -13,16 +10,14 @@ from meeting_notes.autostart import (
     install_autostart,
     uninstall_autostart,
 )
-from meeting_notes.call_sources import SOURCE_GOOGLE_MEET
+from meeting_notes import pipeline
 from meeting_notes.config import Config, ConfigError, config_warnings, load_config
 from meeting_notes.deliver import DeliveryError, deliver_folder
 from meeting_notes.recorder import record_audio, recorder_ended, stop_recording
 from meeting_notes.session import (
     STATE_DONE,
-    STATE_FAILED,
     STATE_TRANSCRIBING,
     allocate_meeting_dir,
-    begin_session,
     clear_active,
     has_transcript,
     iso_now,
@@ -30,32 +25,22 @@ from meeting_notes.session import (
     pid_alive,
     read_active,
     read_status,
-    read_watcher_pid,
     request_stop,
     slugify,
     LOG_FILENAME as WATCH_LOG_FILENAME,
-    stop_requested,
     transcript_path as session_transcript_path,
     update_status,
 )
-from meeting_notes.summarizer import generate_notes
+from meeting_notes.summarizer import DEFAULT_MODEL as SUMMARIZER_DEFAULT_MODEL, generate_notes
 from meeting_notes.transcriber import transcribe
 from meeting_notes.watcher import configure_watch_logging, serve
 from meeting_notes.watch_guard import describe_heartbeat, ensure_until_running
 
 OUTPUT_DIR = os.path.expanduser("~/meeting-notes")
 CONTROL_DIR = os.path.expanduser("~/.meeting-notes")
-DEFAULT_MODEL = os.environ.get("MEETING_NOTES_MODEL", "claude-opus-4-7")
+DEFAULT_MODEL = os.environ.get("MEETING_NOTES_MODEL", SUMMARIZER_DEFAULT_MODEL)
 DEFAULT_WHISPER_MODEL = "medium"
 DEFAULT_LANGUAGE = "en"
-
-
-def _hotkey_label():
-    return "Cmd+Alt+Q" if sys.platform == "darwin" else "Ctrl+Alt+Q"
-
-
-def _hotkey_combo():
-    return "cmd+alt+q" if sys.platform == "darwin" else "ctrl+alt+q"
 
 
 def copy_to_clipboard(text):
@@ -84,76 +69,26 @@ def create_meeting_dir(meeting_name):
     return meeting_dir, today
 
 
-def _install_stop_signal():
-    """Wire up Ctrl+C and the global hotkey to a single stop Event.
-
-    Returns the Event. The caller blocks on it (with periodic timeouts so
-    SIGINT can be delivered on Windows during the wait). SIGBREAK is also
-    accepted on Windows so CTRL_BREAK_EVENT can stop a process group.
-    """
-    stop_event = threading.Event()
-    previous = {}
-
-    def handle_sigint(_sig, _frame):
-        stop_event.set()
-
-    previous[signal.SIGINT] = signal.signal(signal.SIGINT, handle_sigint)
-    if sys.platform == "win32" and hasattr(signal, "SIGBREAK"):
-        try:
-            previous[signal.SIGBREAK] = signal.signal(signal.SIGBREAK, handle_sigint)
-        except Exception:
-            pass
-    stop_event.previous_signals = previous
-
-    hotkey_installed = False
-    try:
-        import keyboard  # type: ignore
-        keyboard.add_hotkey(_hotkey_combo(), stop_event.set)
-        hotkey_installed = True
-    except Exception as e:
-        print(
-            f"Note: global hotkey unavailable ({e}). "
-            "Press Ctrl+C in this terminal to stop.",
-            file=sys.stderr,
-        )
-
-    if hotkey_installed:
-        print(f"Press {_hotkey_label()} (or Ctrl+C) to stop recording.\n")
-    else:
-        print("Press Ctrl+C to stop recording.\n")
-
-    return stop_event
+# The recording pieces live in pipeline.py. These names stay here because
+# callers and tests replace them on this module; cmd_start hands whatever is
+# bound here to the pipeline when it runs.
+_install_stop_signal = pipeline.install_stop_signal
+_restore_stop_signals = pipeline.restore_stop_signals
+_wait_for_stop = pipeline.wait_for_stop
+_release_hotkey = pipeline.release_hotkey
+_takes_tracks = pipeline.takes_tracks
+_wav_seconds = pipeline.wav_seconds
+_check_recording_length = pipeline.check_recording_length
+_uses_meet_speaker_bridge = pipeline.uses_meet_speaker_bridge
+_start_speaker_bridge = pipeline.start_speaker_bridge
+_stop_speaker_bridge = pipeline.stop_speaker_bridge
+_mark_failed = pipeline.mark_failed
+_lower_priority = pipeline.lower_priority
 
 
-def _restore_stop_signals(stop_event):
-    previous = getattr(stop_event, "previous_signals", None) or {}
-    for sig, handler in previous.items():
-        try:
-            signal.signal(sig, handler)
-        except Exception:
-            pass
-
-
-def _wait_for_stop(stop_event, should_stop=None, poll_timeout=0.5):
-    """Block until the stop event fires, polling so SIGINT can be serviced.
-
-    `should_stop` is an optional callback polled alongside the event so a stop
-    file written by `meeting-notes stop` (or another process) ends the
-    recording without a console signal. The default poll is unchanged.
-    """
-    while not stop_event.is_set():
-        if should_stop is not None and should_stop():
-            stop_event.set()
-            break
-        stop_event.wait(timeout=poll_timeout)
-
-
-def _release_hotkey():
-    try:
-        import keyboard  # type: ignore
-        keyboard.unhook_all_hotkeys()
-    except Exception:
-        pass
+def _begin_recording(audio_path, separate_tracks):
+    """Start the recorder bound to this module's `record_audio`."""
+    return pipeline.begin_recording(audio_path, separate_tracks, record_audio)
 
 
 def _wants_keep_audio(args, config):
@@ -200,128 +135,6 @@ def _load_config_lenient():
     for line in config_warnings(config):
         print(f"Warning: {line}", file=sys.stderr)
     return config
-
-
-def _begin_recording(audio_path, separate_tracks):
-    """Write the microphone and everyone else as their own files when we can.
-
-    Windows does this with WASAPI. macOS does it with the audio helper, which
-    is what lets a two-person call be named from the participant tile without
-    captions, the same way Windows does. A test double that only accepts a
-    path keeps the single mixed recording.
-    """
-    if separate_tracks and sys.platform in ("win32", "darwin") and _takes_tracks(record_audio):
-        return record_audio(audio_path, separate_tracks=True)
-    return record_audio(audio_path)
-
-
-def _takes_tracks(function):
-    """Whether `function` accepts ``separate_tracks``.
-
-    Asked up front. Catching TypeError around the call instead would also
-    swallow a real TypeError from inside the recorder and silently fall back
-    to one mixed track, which loses speaker names.
-    """
-    import inspect
-
-    try:
-        parameters = inspect.signature(function).parameters
-    except (TypeError, ValueError):
-        return True
-    return "separate_tracks" in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-    )
-
-
-def _wav_seconds(path):
-    """Length of a WAV file from its size, or None. Works on an unfinalised header."""
-    import wave
-
-    try:
-        with wave.open(path, "rb") as handle:
-            rate = handle.getframerate()
-            width = handle.getsampwidth() * handle.getnchannels()
-        if not rate or not width:
-            return None
-        return max(0, os.path.getsize(path) - 44) / float(rate * width)
-    except Exception:
-        return None
-
-
-def _check_recording_length(meeting_dir, audio_path, wall_seconds):
-    """Record how much audio was captured against how long the recorder ran.
-
-    A large gap means capture stalled or ended early. It is written to
-    status.json and printed, so a short recording is noticed the same day
-    and not when someone reads the transcript.
-    """
-    audio_seconds = _wav_seconds(audio_path)
-    if audio_seconds is None:
-        return None
-    updates = {
-        "audio_seconds": round(audio_seconds, 1),
-        "recording_wall_seconds": round(wall_seconds, 1),
-    }
-    missing = wall_seconds - audio_seconds
-    if wall_seconds >= 30 and audio_seconds < 0.85 * wall_seconds:
-        updates["audio_shortfall_seconds"] = round(missing, 1)
-        print(
-            "Warning: %.0f s of audio was captured in a recording that ran %.0f s "
-            "(%.0f s missing). Capture stalled or ended early."
-            % (audio_seconds, wall_seconds, missing),
-            file=sys.stderr,
-        )
-    try:
-        update_status(meeting_dir, updates)
-    except Exception:
-        pass
-    return updates
-
-
-def _uses_meet_speaker_bridge(source):
-    """The Chrome extension only understands Google Meet.
-
-    Manual recordings and Meet watch sessions keep it. Slack Huddles (and any
-    later source) use the microphone / loopback split and do not collect Meet
-    names.
-    """
-    return source in (None, "", SOURCE_GOOGLE_MEET)
-
-
-def _start_speaker_bridge(meeting_dir, config):
-    """Listen for the Meet extension while this recording is running."""
-    # The bridge is a localhost HTTP server. Windows and macOS both use it so
-    # the Chrome extension can name speakers. Other platforms have no watcher.
-    if not getattr(config, "speaker_labels", False) or sys.platform not in ("win32", "darwin"):
-        return None
-    from meeting_notes.speaker_bridge import SpeakerBridge
-
-    bridge = SpeakerBridge(
-        os.path.join(meeting_dir, "speakers.jsonl"),
-        port=getattr(config, "speaker_bridge_port", 8765),
-    )
-    try:
-        bridge.start()
-    except OSError as exc:
-        print(
-            f"Speaker bridge not started ({exc}). Remote speakers will be labeled Them.",
-            file=sys.stderr,
-        )
-        return None
-    print(
-        f"Speaker bridge: 127.0.0.1:{bridge.bound_port} "
-        "(optional Chrome extension; without it, other people are labeled Them)"
-    )
-    return bridge
-
-
-def _stop_speaker_bridge(bridge):
-    if bridge is None:
-        return
-    try:
-        bridge.stop()
-    except Exception:
-        pass
 
 
 def _keep_previous_transcript(meeting_dir):
@@ -478,35 +291,10 @@ def _refuse_second_session(conflict, automated):
     sys.exit(2)
 
 
-def _mark_failed(folder, error):
-    try:
-        update_status(
-            folder,
-            {
-                "state": STATE_FAILED,
-                "error": error,
-                "finished_at": iso_now(),
-            },
-        )
-    except Exception:
-        pass
-
-
 def _resolve_folder(folder):
     if os.path.isabs(folder):
         return folder
     return os.path.join(OUTPUT_DIR, folder)
-
-
-def _lower_priority(increment=10):
-    """Best-effort nice for the transcription phase (POSIX only)."""
-    nice = getattr(os, "nice", None)
-    if nice is None:
-        return
-    try:
-        nice(increment)
-    except OSError:
-        pass
 
 
 def cmd_start(args):
@@ -534,7 +322,6 @@ def cmd_start(args):
     else:
         meeting_dir, today = create_meeting_dir(meeting_name)
 
-    audio_path = os.path.join(meeting_dir, "audio.wav")
     transcript_file = session_transcript_path(meeting_dir)
 
     if has_transcript(meeting_dir):
@@ -546,140 +333,50 @@ def cmd_start(args):
         )
         sys.exit(1)
 
-    mode = "watch" if automated else "manual"
-    source = _optional_text(getattr(args, "source", None))
-    begin_session(
-        meeting_dir,
-        CONTROL_DIR,
-        mode=mode,
-        transcript_only=transcript_only,
+    request = pipeline.SessionRequest(
         meeting_name=meeting_name,
+        meeting_dir=meeting_dir,
+        meeting_date=today,
+        control_dir=CONTROL_DIR,
+        config=config,
+        mode="watch" if automated else "manual",
+        honor_existing_stop=bool(automated or output_dir),
+        transcript_only=transcript_only,
+        keep_audio=_wants_keep_audio(args, config),
+        model=model,
         whisper_model=whisper_model,
         language=language,
+        source=_optional_text(getattr(args, "source", None)),
         meet_code=_optional_text(getattr(args, "meet_code", None)),
         window_title=_optional_text(getattr(args, "window_title", None)),
         meet_participants=_parse_name_list(getattr(args, "meet_participants", None)),
         joined_at=_optional_text(getattr(args, "joined_at", None)),
-        break_ok=False,
-        honor_existing_stop=bool(automated or output_dir),
-        source=source,
     )
-
-    # --- Recording ---
-    print(f"Recording meeting: {meeting_name}")
-    print(f"Output directory: {meeting_dir}")
-
-    stop_event = None
-    handle = None
-    bridge = None
+    # Looked up now, not at import: tests and callers replace these names.
+    hooks = pipeline.Hooks(
+        record_audio=record_audio,
+        stop_recording=stop_recording,
+        recorder_ended=recorder_ended,
+        transcribe=transcribe,
+        generate_notes=generate_notes,
+        install_stop_signal=_install_stop_signal,
+        restore_stop_signals=_restore_stop_signals,
+        wait_for_stop=_wait_for_stop,
+        release_hotkey=_release_hotkey,
+        uses_meet_speaker_bridge=_uses_meet_speaker_bridge,
+        begin_recording=_begin_recording,
+        start_speaker_bridge=_start_speaker_bridge,
+        lower_priority=_lower_priority,
+    )
     try:
-        stop_event = _install_stop_signal()
-        bridge = None
-        if _uses_meet_speaker_bridge(source):
-            bridge = _start_speaker_bridge(meeting_dir, config)
-        try:
-            handle = _begin_recording(audio_path, bool(config.speaker_labels))
-        except SystemExit:
-            _mark_failed(meeting_dir, "recording failed to start")
-            raise
-        if bridge is not None:
-            bridge.mark_audio_start()
-        recording_began = time.monotonic()
-        ended_early = {"value": False}
-
-        def _should_stop():
-            if stop_requested(meeting_dir, CONTROL_DIR):
-                return True
-            if recorder_ended(handle):
-                ended_early["value"] = True
-                return True
-            return False
-
-        try:
-            _wait_for_stop(stop_event, should_stop=_should_stop)
-        finally:
-            recording_wall = time.monotonic() - recording_began
-            if ended_early["value"]:
-                print(
-                    "Error: the recorder stopped by itself after %.0f s. "
-                    "Transcribing what was captured." % recording_wall,
-                    file=sys.stderr,
-                )
-                try:
-                    update_status(meeting_dir, {"recorder_ended_early": True})
-                except Exception:
-                    pass
-            print("\nStopping recording...")
-            if handle is not None:
-                try:
-                    stop_recording(handle)
-                except Exception as e:
-                    print(f"Recorder error: {e}", file=sys.stderr)
-            _release_hotkey()
-            _stop_speaker_bridge(bridge)
-            bridge = None
-
-        if not os.path.exists(audio_path) or os.path.getsize(audio_path) == 0:
-            _mark_failed(meeting_dir, "No audio was recorded")
-            print(
-                "Error: No audio was recorded. Check your audio device settings.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-
-        stopped_at = iso_now()
-        update_status(
-            meeting_dir,
-            {
-                "recording_stopped_at": stopped_at,
-                "left_at": stopped_at,
-            },
-        )
-        _check_recording_length(meeting_dir, audio_path, recording_wall)
-        from meeting_notes.session_finish import SessionFinishError, finish_folder
-        from meeting_notes.transcriber import transcribe_paths
-
-        # Recording is over. Free the session lock so the watcher can record
-        # the next call while this one transcribes, and drop priority so the
-        # transcription does not starve that new recording.
-        clear_active(CONTROL_DIR, pid=os.getpid())
-        _lower_priority()
-        try:
-            result = finish_folder(
-                meeting_dir,
-                config,
-                meeting_name=meeting_name,
-                meeting_date=today,
-                model=model,
-                whisper_model=whisper_model,
-                language=language,
-                transcript_only=transcript_only,
-                keep_audio=_wants_keep_audio(args, config),
-                control_dir=CONTROL_DIR,
-                transcribe_plain=lambda path: transcribe(
-                    path, model_size=whisper_model, language=language
-                ),
-                transcribe_paths=lambda paths: transcribe_paths(
-                    paths,
-                    model_size=whisper_model,
-                    language=language,
-                    word_timestamps=True,
-                ),
-                notes_fn=generate_notes,
-            )
-        except SessionFinishError:
-            sys.exit(1)
-        notes = result.get("notes")
-        if notes and not transcript_only and copy_to_clipboard(notes):
-            print("Notes copied to clipboard — paste into Notion with Ctrl+V.")
-    except Exception as exc:
-        _mark_failed(meeting_dir, f"{type(exc).__name__}: {exc}")
-        raise
-    finally:
-        _stop_speaker_bridge(bridge)
-        if stop_event is not None:
-            _restore_stop_signals(stop_event)
-        clear_active(CONTROL_DIR, pid=os.getpid())
+        result = pipeline.record_session(request, hooks)
+    except pipeline.SessionError as exc:
+        sys.exit(exc.exit_code)
+    notes = result.get("notes")
+    # Only for a recording someone started by hand. A watcher session
+    # finishing in the background must not replace what is on the clipboard.
+    if notes and not transcript_only and not automated and copy_to_clipboard(notes):
+        print("Notes copied to clipboard — paste into Notion with Ctrl+V.")
 
 
 def cmd_reprocess(args):
@@ -973,7 +670,9 @@ def _config_status_line():
 
 def _print_watch_status():
     status = autostart_status(CONTROL_DIR)
-    pid = read_watcher_pid(CONTROL_DIR)
+    from meeting_notes.watch_guard import read_instance
+
+    pid = (read_instance(CONTROL_DIR) or {}).get("pid")
     running = bool(pid) and pid_alive(pid)
     installed = "installed" if status["installed"] else "not installed"
     print(f"Autostart: {installed} ({status['detail']})")
@@ -1177,7 +876,7 @@ def cmd_speakers(args):
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-    if args.path:
+    if getattr(args, "path", None):
         print(folder)
         return
     print(f"Copied the Meet speaker extension to:\n  {folder}\n")

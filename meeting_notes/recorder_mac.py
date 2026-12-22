@@ -23,16 +23,6 @@ def check_ffmpeg():
         sys.exit(1)
 
 
-def list_audio_devices():
-    """List available AVFoundation audio devices."""
-    result = subprocess.run(
-        ["ffmpeg", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-        capture_output=True,
-        text=True,
-    )
-    return result.stderr
-
-
 FIRST_FRAME_MARKER = "capture: first-frame-epoch="
 
 
@@ -94,41 +84,6 @@ def _track_paths(output_path):
     )
 
 
-TAPFIX_SHIM = os.path.expanduser("~/.meeting-notes/shim/libtapfix.dylib")
-
-
-class _TapfixEnv:
-    """Load the tap-fix shim into the already-authorized helper for `record`.
-
-    Helpers built before the isExclusive fix tap no process (digital silence).
-    The shim forces the global tap to stay exclusive without rebuilding, so
-    the helper keeps its code signature and its existing TCC grants.
-    MEETING_NOTES_TAPFIX=0 turns it off.
-    """
-
-    def __init__(self, helper=None):
-        self.helper = helper
-
-    def __enter__(self):
-        from meeting_notes.macos_capture import is_signed_helper
-
-        self.previous = os.environ.get("DYLD_INSERT_LIBRARIES")
-        self.applied = (
-            not is_signed_helper(self.helper)  # built from fixed source; no shim
-            and os.environ.get("MEETING_NOTES_TAPFIX", "1") != "0"
-            and self.previous is None
-            and os.path.isfile(TAPFIX_SHIM)
-        )
-        if self.applied:
-            os.environ["DYLD_INSERT_LIBRARIES"] = TAPFIX_SHIM
-        return self
-
-    def __exit__(self, *exc):
-        if self.applied:
-            os.environ.pop("DYLD_INSERT_LIBRARIES", None)
-        return False
-
-
 class _ScreenCaptureEnv:
     """Tell the helper not to start ScreenCaptureKit when it has no grant."""
 
@@ -160,7 +115,7 @@ def _start_helper(helper, output_path, device_index, separate_tracks=False):
     AVFoundation input and cannot hear other applications, so it is only the
     fallback when the helper is missing or refuses to start.
     """
-    with _TapfixEnv(helper), _ScreenCaptureEnv(helper):
+    with _ScreenCaptureEnv(helper):
         process = popen_responsible(
             helper_record_argv(
                 helper,
